@@ -1609,6 +1609,28 @@ test("autoAllowBehaviors computes hard-block on the filtered set", () => {
   }
 });
 
+test("autoAllowBehaviors ignores hard-block, deny-tier, and confirmation ids", () => {
+  configureAutoAllow(["disk-format", "git-force-push-protected", "shutdown-reboot", "privileged-exec"]);
+  try {
+    const format = analyzeCommand("mkfs --help");
+    assert.deepEqual(format.behaviors, ["disk-format"]);
+    assert.equal(format.hardBlocked, true);
+
+    const push = analyzeCommand("git push --force origin main");
+    assert.ok(push.behaviors.includes("git-force-push-protected"));
+    assert.equal(push.denyTier, true);
+
+    const shutdown = analyzeBashOperation("shutdown --help", "/work/project", "/work/project", { hasUI: false });
+    assert.ok(shutdown.behaviors.includes("shutdown-reboot"));
+    assert.equal(shutdown.requiresConfirmation, true);
+
+    // Reviewable ids in the same list still apply.
+    assert.deepEqual(analyzeCommand("sudo id").behaviors, []);
+  } finally {
+    configureAutoAllow([]);
+  }
+});
+
 test("autoAllowBehaviors applies inside substitutions and find -exec", () => {
   configureAutoAllow(["git-rebase"]);
   try {

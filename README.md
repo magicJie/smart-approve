@@ -329,7 +329,7 @@ The legacy `coverage.hub` key is ignored. `autoFallback` is a legacy key: it is 
 | `analysisTimeoutMs` | `30000` | Chat: timeout per RPC attempt. Native decision: deadline for the whole analysis, including model-header resolution. `0` disables the plugin timeout; provider limits still apply |
 | `rpcIdleTimeoutMs` | `600000` | Idle lifetime of the persistent RPC child in ms; `0` = keep alive until session end |
 | `model` | `@tiny` | Chat role alias/provider/id, or a fully qualified registered Pi classifier / OMP native-judgment model |
-| `autoAllowBehaviors` | `[]` | Behavior ids removed from detection results; commands that only match these pass with no dialog and no LLM call, in both interactive and auto modes |
+| `autoAllowBehaviors` | `[]` | Behavior ids removed from detection results; commands that only match these pass with no dialog and no LLM call, in both interactive and auto modes. Hard-block, deny-tier, and `shutdown-reboot` ids are ignored |
 
 ### Auto-allow behaviors (routine operations)
 

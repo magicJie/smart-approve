@@ -15,6 +15,7 @@ import { AutoDecisionPolicy } from "./policy.ts";
 import type { SmartApproveConfig } from "./config.ts";
 import { BashToolGate, UNRESOLVED_CWD } from "./bash-tool.ts";
 import { EvalToolGate } from "./eval-tool.ts";
+import { configureAutoAllow } from "./behaviors.ts";
 import type { GateDeps, ToolGate } from "./gate.ts";
 
 function makeConfig(overrides: Partial<SmartApproveConfig> = {}): SmartApproveConfig {
@@ -1380,6 +1381,27 @@ test("bash: wrapped hard blocks reject before allowlist, headless wrapped shutdo
   assert.equal(plain.calls.analyze, 1);
   assert.equal(plainResult.content[0].text, "native-run");
   assert.equal(plain.calls.delegate, 1);
+});
+
+test("bash: autoAllowBehaviors cannot lift hard blocks or headless confirmation", async () => {
+  configureAutoAllow(["disk-format", "shutdown-reboot", "git-force-push-protected"]);
+  try {
+    const hard = makeHarness({ mode: "auto" });
+    const format = await run(BashToolGate, hard, { command: "mkfs --help" });
+    assert.equal(format.isError, true);
+    assert.equal((format.details as { blocked: boolean }).blocked, true);
+    assert.equal(hard.calls.delegate, 0);
+    assert.equal(hard.calls.analyze, 0);
+
+    const headless = makeHarness({ mode: "auto", autoInHeadless: true }, { hasUI: false });
+    const shutdown = await run(BashToolGate, headless, { command: "shutdown --help" });
+    assert.equal(shutdown.isError, true);
+    assert.equal((shutdown.details as { reason: string }).reason, "no-ui");
+    assert.equal(headless.calls.analyze, 0);
+    assert.equal(headless.calls.delegate, 0);
+  } finally {
+    configureAutoAllow([]);
+  }
 });
 
 // ── REVIEW B2: eval keeps inner verdicts and privileged note ──────────

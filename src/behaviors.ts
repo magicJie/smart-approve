@@ -2014,10 +2014,21 @@ const DENY_TIER_BEHAVIORS: Record<string, true> = {
  *  Populated by configureAutoAllow when config loads. */
 const autoAllowBehaviors = new Set<string>();
 
-/** Replace the auto-allow behavior set. Unknown ids simply never match. */
+/** Behaviors whose verdict config must never relax: hard blocks, deny tier,
+ *  and the headless shutdown confirmation (derived from `shutdown-reboot`). */
+const NON_ALLOWABLE_BEHAVIORS: Record<string, true> = {
+  ...HARD_BLOCK_BEHAVIORS,
+  ...DENY_TIER_BEHAVIORS,
+  "shutdown-reboot": true,
+};
+
+/** Replace the auto-allow behavior set. Unknown ids simply never match;
+ *  hard-block, deny-tier, and confirmation ids are ignored. */
 export function configureAutoAllow(behaviors: readonly string[]): void {
   autoAllowBehaviors.clear();
-  for (const behavior of behaviors) autoAllowBehaviors.add(behavior);
+  for (const behavior of behaviors) {
+    if (!(behavior in NON_ALLOWABLE_BEHAVIORS)) autoAllowBehaviors.add(behavior);
+  }
 }
 
 /** Normalize shell input without treating `#` inside quotes as a comment. */
