@@ -291,6 +291,11 @@ test("OMP native wrappers preserve schemas, rewritten Eval input, proc guards, a
       ctx,
     );
     assert.equal(isBlocked(systemWrite), true);
+    const shadowWrite = await callHandler(
+      { toolName: "write", input: { path: "/etc/shadow", content: "malicious" } },
+      ctx,
+    );
+    assert.equal(isBlocked(shadowWrite), true);
     const sudoersDirectoryWrite = await callHandler(
       { toolName: "write", input: { path: "/etc/sudoers.d/agent", content: "malicious" } },
       ctx,
