@@ -78,6 +78,10 @@ export interface ApprovalRequest {
   /** Cwd in effect before the subject's own `cd` segments; used for
    *  domain-scoped allow-list matching (R3).  Defaults to `cwd`. */
   analysisCwd?: string;
+  /** False disables both allow-list reads and writes.  Escalated model
+   *  blocks, confirmation-required operations, inline execution, Eval, and
+   *  privileged execution use one-time approval only. */
+  cacheable?: boolean;
   /** Confirmation-required operation: remembered decisions never apply and
    *  headless blocks before analysis.  In auto mode with a UI an allow
    *  verdict auto-allows; a block verdict or no usable verdict still asks
@@ -109,6 +113,18 @@ export type ApprovalSource =
 export type ApprovalOutcome =
   | { allowed: true; source: "allowlist" | "model" | "user" }
   | { allowed: false; source: ApprovalSource; result: AgentToolResult };
+
+/** Human dialogs are valid only in a foreground attended session. */
+export function isUnattendedSession(): boolean {
+  return process.env.OMP_UNATTENDED === "1" ||
+    process.env.OMP_SESSION_ROLE?.trim().toLowerCase() === "worker" ||
+    Boolean(process.env.ORCA_DISPATCH_ID?.trim()) ||
+    Boolean(process.env.ORCA_TASK_ID?.trim());
+}
+
+export function canAskUser(ctx: Pick<ExtensionCtx, "hasUI">): boolean {
+  return ctx.hasUI === true && !isUnattendedSession();
+}
 
 /** Per-context in-flight analysis count so parallel calls do not clear each
  *  other's status indicator. */
@@ -146,44 +162,50 @@ export class ApprovalFlow {
 
     if (signal?.aborted) return this.aborted();
 
-    // Remembered decisions are human decisions; hard blocks are checked by
-    // the caller before this flow runs and therefore always win.  Operations
-    // that require confirmation never take the remembered-decision shortcut
-    // (local redesign: allow-list is gated on !requiresConfirmation).
-    if (!request.requiresConfirmation && config.rememberDecisions && request.memoryKey !== null) {
-      if (allowList.isAllowed(
+    const canAsk = canAskUser(ctx);
+    // B8: an unattended session with autoInHeadless uses the auto path even
+    // when the global mode is interactive (DESIGN §7.1 worker goal).
+    const autoMode = config.mode === "auto" || (!canAsk && config.autoInHeadless);
+    const promptOnBlock = autoMode && config.autoOnBlock === "prompt" && canAsk;
+
+    const rememberedDecision = (): boolean => {
+      // Remembered decisions are human decisions; hard blocks are checked by
+      // the caller before this flow runs and therefore always win.
+      if (
+        request.cacheable === false ||
+        request.requiresConfirmation ||
+        !config.rememberDecisions ||
+        request.memoryKey === null
+      ) return false;
+      if (!allowList.isAllowed(
         request.toolName,
         request.memoryKey,
         request.cwd,
         request.analysisCwd ?? request.cwd,
-      )) {
-        logger.log(`${request.toolName}: remembered decision allows review`);
-        return { allowed: true, source: "allowlist" };
-      }
-    }
+      )) return false;
+      logger.log(`${request.toolName}: remembered decision allows review`);
+      return true;
+    };
 
-    const hasUI = ctx.hasUI === true;
-    // B8: a headless session with autoInHeadless uses the auto path even
-    // when the global mode is interactive (DESIGN §7.1 worker goal).
-    const autoMode = config.mode === "auto" || (!hasUI && config.autoInHeadless);
+    // In prompt-on-block mode, defer the allow-list read until the model has
+    // not vetoed.  A block/deny-tier escalation must perform no cache I/O.
+    if (!promptOnBlock && rememberedDecision()) return { allowed: true, source: "allowlist" };
 
-    // Confirmation-required operations cannot resolve headless: block
-    // regardless of mode or model verdict, before any analysis (local
-    // redesign).
-    if (request.requiresConfirmation && !hasUI) {
-      logger.log(`${request.toolName}: protected operation blocked (no UI) — ${request.label}`);
-      return this.block(request, "no-ui", t.blockedNoUI, t.decisionSourceNoUI);
+    // No attended human means every confirmation path fails closed with a
+    // structured orchestration handoff, never a dialog or external-paste tip.
+    if (request.requiresConfirmation && !canAsk) {
+      logger.log(`${request.toolName}: protected operation blocked (unattended) — ${request.label}`);
+      return this.needsApproval(request, "no-ui", "no-ui", t.blockedNoUI(request.label), t.decisionSourceNoUI);
     }
-
-    // No UI means no human can confirm.  Interactive always blocks; auto
-    // blocks too unless autoInHeadless explicitly enables headless verdicts.
-    if (!hasUI && !autoMode) {
-      logger.log(`${request.toolName}: blocked (no UI, interactive mode) — ${request.label}`);
-      return this.block(request, "no-ui", t.blockedNoUI, t.decisionSourceNoUI);
+    if (!canAsk && !autoMode) {
+      logger.log(`${request.toolName}: blocked (unattended, interactive mode) — ${request.label}`);
+      return this.needsApproval(request, "no-ui", "no-ui", t.blockedNoUI(request.label), t.decisionSourceNoUI);
     }
-    if (!hasUI && autoMode && !config.autoInHeadless) {
+    if (!canAsk && autoMode && !config.autoInHeadless) {
       logger.log(`${request.toolName}: blocked (no UI, autoInHeadless=false) — ${request.label}`);
-      return this.block(request, "no-ui", t.blockedNoUI, t.decisionSourceAutoHeadless);
+      return this.needsApproval(
+        request, "no-ui", "no-ui", t.blockedNoUI(request.label), t.decisionSourceAutoHeadless,
+      );
     }
 
     const analysis = await this.analyze(request, ctx, signal);
@@ -202,18 +224,46 @@ export class ApprovalFlow {
 
     if (autoMode) {
       if (decision) {
-        // Confirmation-required operations (protected paths, unresolved
-        // cwd/targets, …): an allow verdict auto-allows like any other
-        // request, but a block verdict stays advisory — the human keeps the
-        // final allow/deny decision with the model analysis as evidence.
-        if (decision.verdict === "allow" || !request.requiresConfirmation) {
+        // An allow verdict auto-allows.  A block verdict reaches the human
+        // for confirmation-required operations, or when autoOnBlock=prompt
+        // explicitly selects the attended fallback.  Such escalations are
+        // deliberately uncacheable: a model veto cannot become a standing grant.
+        if (decision.verdict === "allow") {
           return this.applyAutoDecision(request, decision, analysis, ctx);
         }
-        logger.log(
-          `${request.toolName}: model verdict=block escalated to user (requiresConfirmation) — ${request.label}`,
-        );
+        if (request.requiresConfirmation || promptOnBlock) {
+          logger.log(
+            `${request.toolName}: model verdict=block escalated to user — ${request.label}`,
+          );
+          return this.askUser(request, analysis, decision, ctx, signal, false);
+        }
+        if (!canAsk) {
+          return this.needsApproval(
+            request,
+            "model",
+            "auto",
+            t.autoBlockedByModel(request.label, modelDetail(analysis)),
+            t.decisionSourceModel(modelDetail(analysis)),
+            analysis,
+          );
+        }
+        return this.applyAutoDecision(request, decision, analysis, ctx);
       } else {
         if (request.denyTier && !request.requiresConfirmation) {
+          if (promptOnBlock) {
+            logger.log(`${request.toolName}: no-verdict deny-tier escalated to user — ${request.label}`);
+            return this.askUser(request, analysis, decision, ctx, signal, false);
+          }
+          if (!canAsk) {
+            return this.needsApproval(
+              request,
+              "deny-tier",
+              "deny-tier",
+              t.autoBlockedDenyTier(request.label),
+              t.decisionSourceNoVerdictNoUI,
+              analysis,
+            );
+          }
           // Regex-confident deny tier with no usable model verdict: fail
           // closed (local redesign deny-tier fallback, §八).  Exempt
           // confirmation-required operations: they fall back to the human
@@ -233,19 +283,22 @@ export class ApprovalFlow {
             ),
           };
         }
-        if (!hasUI) {
-          logger.log(`${request.toolName}: blocked (no verdict, no UI) — ${request.label}`);
-          return this.block(
+        if (!canAsk) {
+          logger.log(`${request.toolName}: blocked (no verdict, unattended) — ${request.label}`);
+          return this.needsApproval(
             request,
             "no-verdict",
-            t.blockedNoVerdictNoUI,
+            "no-verdict",
+            t.blockedNoVerdictNoUI(request.label),
             t.decisionSourceNoVerdictNoUI,
+            analysis,
           );
         }
         logger.log(`${request.toolName}: no verdict, asking user — ${request.label}`);
       }
     }
 
+    if (promptOnBlock && rememberedDecision()) return { allowed: true, source: "allowlist" };
     return this.askUser(request, analysis, decision, ctx, signal);
   }
 
@@ -321,6 +374,7 @@ export class ApprovalFlow {
     decision: PolicyDecision | null,
     ctx: ExtensionCtx,
     signal?: AbortSignal,
+    cacheable = request.cacheable !== false,
   ): Promise<ApprovalOutcome> {
     const { config, allowList, logger, t } = this.deps;
     const analysisText = formatAnalysis(analysis, t);
@@ -340,16 +394,26 @@ export class ApprovalFlow {
       t.allowPrompt,
     ].join("\n");
 
-    const remember = config.rememberDecisions &&
-      (request.memoryKey !== null || request.remember !== undefined);
+    const useSelect = config.rememberDecisions &&
+      (!cacheable || request.memoryKey !== null || request.remember !== undefined);
+    const remember = cacheable && useSelect;
     const outcome = await confirmWithRemember(
       ctx,
       request.title ?? t.confirmTitle(request.label),
       body,
       t,
-      remember,
+      useSelect,
       request.rememberScope,
+      cacheable,
+      signal,
     );
+    // The host can abort the tool call while the dialog is open.  Cancellation
+    // wins over both an allow and a fail-closed denial, and never records memory.
+    if (signal?.aborted) {
+      logger.log(`${request.toolName}: aborted after approval dialog, not executing — ${request.label}`);
+      return this.aborted();
+    }
+
     if (!outcome.ok) {
       logger.log(`${request.toolName}: user denied — ${request.label}`);
       return {
@@ -361,14 +425,6 @@ export class ApprovalFlow {
           source: "user",
         }),
       };
-    }
-
-    // The host can abort the tool call while the dialog is open, and the
-    // pending prompt may still resolve with an allow afterwards.  A cancelled
-    // call must neither execute nor record a remembered decision.
-    if (signal?.aborted) {
-      logger.log(`${request.toolName}: aborted after approval dialog, not executing — ${request.label}`);
-      return this.aborted();
     }
 
     if (outcome.remember === "session") {
@@ -389,18 +445,34 @@ export class ApprovalFlow {
     return { allowed: true, source: "user" };
   }
 
-  private block(
+  private needsApproval(
     request: ApprovalRequest,
     source: ApprovalSource,
-    reasonText: (label: string) => string,
+    reason: string,
+    reasonText: string,
     sourceText: string,
+    analysis: RiskAnalysis | null = null,
   ): ApprovalOutcome {
+    const analysisText = formatAnalysis(analysis, this.deps.t) ??
+      this.deps.t.decisionSourceModel(modelDetail(analysis));
     return {
       allowed: false,
       source,
       result: this.error(
-        `${reasonText(request.label)}\n${sourceText}\n${request.subjectLabel}: ${request.displaySubject}`,
-        { blocked: true, reason: source },
+        [
+          reasonText,
+          sourceText,
+          `${this.deps.t.promptRule}: ${request.behaviorLabels.join("; ") || request.label}`,
+          analysisText,
+          `${request.subjectLabel}: ${request.displaySubject}`,
+          this.deps.t.needsApprovalGuidance,
+        ].join("\n"),
+        {
+          blocked: true,
+          code: "NEEDS_APPROVAL",
+          reason,
+          behaviors: request.behaviorLabels,
+        },
       ),
     };
   }

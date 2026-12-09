@@ -11,6 +11,7 @@ import * as path from "node:path";
 import type {
   ExtensionAPI,
   ExtensionCtx,
+  AgentToolResult,
   HostToolInfo,
   ToolCallEvent,
   ToolResultEvent,
@@ -18,9 +19,9 @@ import type {
 import { Logger } from "./logger";
 import { detectLang, getI18n, makeLabel } from "./i18n";
 import type { Lang } from "./i18n";
-import { ProtectedPathMatcher, resolveFilesystemPathCandidates, semanticPathCandidates } from "./paths";
+import { ProtectedPathMatcher, isSelfPrivilegeWriteTarget, resolveFilesystemPathCandidates, semanticPathCandidates } from "./paths";
 import { ConfigStore } from "./config";
-import { AllowList } from "./allowlist";
+import { AllowList, resolveApprovalProfile } from "./allowlist";
 import { SessionContextGatherer } from "./context";
 import { HostResolver, ModelInvoker } from "./host";
 import { AutoDecisionPolicy } from "./policy";
@@ -41,6 +42,14 @@ import {
   setTrackedServiceCwd,
   type TrackedProcInput,
 } from "./proc-input-guard.ts";
+
+function toolCallBlockReason(result: AgentToolResult): string {
+  const text = result.content[0]?.text || "Blocked by Smart Approve";
+  return result.details && typeof result.details === "object" &&
+    "code" in result.details && result.details.code === "NEEDS_APPROVAL"
+    ? `[NEEDS_APPROVAL] ${text}`
+    : text;
+}
 
 function findNativeTool(tools: HostToolInfo[] | undefined, name: string): HostToolInfo | undefined {
   return tools?.find((tool) => tool.name === name && tool.sourceInfo?.source === "builtin");
@@ -199,7 +208,11 @@ class SmartApprove {
     this.logger = new Logger();
     this.lang = detectLang();
     this.configStore = new ConfigStore(this.logger);
-    this.allowList = new AllowList(this.configStore.allowListPath, this.logger);
+    this.allowList = new AllowList(
+      this.configStore.allowListPath,
+      this.logger,
+      resolveApprovalProfile,
+    );
     this.pathMatcher = new ProtectedPathMatcher(this.configStore.config.protectedPaths);
     this.contextGatherer = new SessionContextGatherer(this.logger);
     const host = new HostResolver(this.logger);
@@ -249,13 +262,13 @@ class SmartApprove {
       if (event.toolName === "bash" && this.eventGate.bash && this.bashGate) {
         const authorization = await this.bashGate.authorize(event.input, ctx.signal, ctx);
         if (!authorization.allowed) {
-          return { block: true, reason: authorization.result.content[0]?.text || "Blocked by Smart Approve" };
+          return { block: true, reason: toolCallBlockReason(authorization.result) };
         }
       }
       if (event.toolName === "eval" && this.eventGate.eval && this.evalGate) {
         const authorization = await this.evalGate.authorize(event.input, ctx.signal, ctx);
         if (!authorization.allowed) {
-          return { block: true, reason: authorization.result.content[0]?.text || "Blocked by Smart Approve" };
+          return { block: true, reason: toolCallBlockReason(authorization.result) };
         }
       }
       if (event.toolName === "write" && this.procInputEnabled) {
@@ -283,7 +296,7 @@ class SmartApprove {
             if (!authorization.allowed) {
               return {
                 block: true,
-                reason: authorization.result.content[0]?.text || "Blocked by Smart Approve",
+                reason: toolCallBlockReason(authorization.result),
               };
             }
           }
@@ -437,17 +450,25 @@ class SmartApprove {
     event: ToolCallEvent,
     ctx: ExtensionCtx,
   ): Promise<void | { block: true; reason: string }> {
-    const config = this.configStore.config;
     const cwd = ctx.cwd || process.cwd();
     const targets = collectProtectedTargets(event).filter(
       (target) => !/^(?:proc|xd|agent|out):\/\//i.test(target),
     );
-    const hardBlockedPaths = targets.filter((target) => isHardBlockedFileTarget(target, cwd));
+    const selfPrivilegePaths = targets.filter((target) => isSelfPrivilegeWriteTarget(target, cwd));
+    const hardBlockedPaths = [...new Set([
+      ...selfPrivilegePaths,
+      ...targets.filter((target) => isHardBlockedFileTarget(target, cwd)),
+    ])];
     if (hardBlockedPaths.length > 0) {
-      const label = makeLabel(
-        "System-sensitive file or device writes are hard-blocked",
-        "系统敏感文件或设备写入已拦截",
-      );
+      const label = selfPrivilegePaths.length > 0
+        ? makeLabel(
+            "Approval-control file or Orca state writes are hard-blocked",
+            "审批控制文件或 Orca 状态写入已硬拦截",
+          )
+        : makeLabel(
+            "System-sensitive file or device writes are hard-blocked",
+            "系统敏感文件或设备写入已拦截",
+          );
       return {
         block: true,
         reason: `Blocked: ${label[this.lang]}\n${this.t.decisionSourceHardBlock}\n${this.t.filePath}: ${hardBlockedPaths.join("\n")}`,
@@ -456,13 +477,7 @@ class SmartApprove {
     const protectedPaths = targets.filter((target) => this.pathMatcher.isProtected(target, cwd));
     if (protectedPaths.length === 0) return;
 
-    const needsReview = config.rememberDecisions
-      ? protectedPaths.filter((target) => !this.allowList.isAllowed(event.toolName, target, cwd))
-      : protectedPaths;
-    // needsReview contains only the protected targets not yet covered by a
-    // remembered human decision.
-    if (needsReview.length === 0) return;
-
+    const needsReview = protectedPaths;
     const t = this.t;
     const targetLabel = needsReview.join("\n");
     const title = t.confirmPathTitle(
@@ -477,26 +492,14 @@ class SmartApprove {
         promptSubjectLabel: t.filePath,
         displaySubject: targetLabel,
         behaviorLabels: [t.protectedPathBehavior],
-        // Targets were already filtered through the allow-list above; the
-        // flow must review exactly `needsReview`, and remember each target.
+        // Protected-path writes are one-time decisions: no remembered
+        // shortcut, no allow-list read/write, and no headless dialog.
         memoryKey: null,
+        cacheable: false,
         cwd,
-        // Protected-path writes require confirmation: no remembered
-        // shortcut, headless blocks.  In auto mode an allow verdict
-        // auto-allows; a block verdict or missing verdict still asks the
-        // human, with model analysis as dialog evidence.
         requiresConfirmation: true,
         rememberScope: "both",
         title,
-        remember: (choice) => {
-          for (const target of needsReview) {
-            if (choice === "session") {
-              this.allowList.rememberSession(event.toolName, target, cwd);
-            } else {
-              this.allowList.rememberPermanent(event.toolName, target, cwd);
-            }
-          }
-        },
       },
       ctx,
       ctx.signal,
@@ -504,7 +507,7 @@ class SmartApprove {
     if (outcome.allowed) return;
     return {
       block: true,
-      reason: outcome.result.content[0]?.text || t.userDenied(targetLabel),
+      reason: toolCallBlockReason(outcome.result),
     };
   }
 }

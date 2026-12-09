@@ -5,7 +5,7 @@
  * formats the LLM risk analysis into dialog body lines.
  */
 
-import type { ExtensionCtx, RememberChoice, RiskAnalysis } from "./types";
+import type { DialogOptions, ExtensionCtx, RememberChoice, RiskAnalysis } from "./types";
 import type { I18n } from "./i18n";
 
 /** Format model analysis into dialog body lines. */
@@ -17,6 +17,29 @@ export function formatAnalysis(analysis: RiskAnalysis | null, t: I18n): string |
   if (analysis.detail) lines.push(`${t.detail}: ${analysis.detail}`);
   if (analysis.recommend) lines.push(`${t.recommend}: ${analysis.recommend}`);
   return lines.length ? lines.join("\n") : null;
+}
+
+const DIALOG_ABORTED = Symbol("dialog-aborted");
+
+async function withDialogAbort<T>(
+  operation: (options: DialogOptions) => Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T | typeof DIALOG_ABORTED> {
+  if (signal?.aborted) return DIALOG_ABORTED;
+  if (!signal) return operation({});
+
+  const settled = Promise.withResolvers<T | typeof DIALOG_ABORTED>();
+  const onAbort = (): void => settled.resolve(DIALOG_ABORTED);
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    operation({ signal }).then(
+      (value) => settled.resolve(value),
+      (error: unknown) => settled.reject(error),
+    );
+    return await settled.promise;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
 }
 
 /**
@@ -38,23 +61,43 @@ export async function confirmWithRemember(
   t: I18n,
   rememberDecisions: boolean,
   scope: "session" | "both" = "both",
+  cacheable = true,
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; remember: RememberChoice }> {
-  if (!rememberDecisions || typeof ctx.ui.select !== "function") {
-    const ok = await ctx.ui.confirm(title, body);
-    return { ok, remember: "none" };
-  }
+  try {
+    if (!rememberDecisions || typeof ctx.ui.select !== "function") {
+      const ok = await withDialogAbort(
+        (options) => ctx.ui.confirm(title, body, options),
+        signal,
+      );
+      return { ok: ok === true, remember: "none" };
+    }
 
-  const choices = scope === "both"
-    ? [t.sessionAllow, t.permanentAllow, t.deny]
-    : [t.sessionAllow, t.deny];
-  const choice = await ctx.ui.select(title + "\n\n" + body, choices);
+    const choices = !cacheable
+      ? [t.allowOnce, t.deny]
+      : scope === "both"
+        ? [t.allowOnce, t.sessionAllow, t.permanentAllow, t.deny]
+        : [t.allowOnce, t.sessionAllow, t.deny];
+    // The host focuses the first choice by default: Allow once is always the
+    // safest affirmative option and never writes decision memory.
+    const choice = await withDialogAbort(
+      (options) => ctx.ui.select!(title + "\n\n" + body, choices, options),
+      signal,
+    );
 
-  // OMP resolves select() with the option label (string), not an index.
-  // Accept both string-label and numeric-index for robustness across hosts.
-  if (choice === t.sessionAllow || choice === 0) return { ok: true, remember: "session" };
-  if (scope === "both" && (choice === t.permanentAllow || choice === 1)) {
-    return { ok: true, remember: "permanent" };
+    // OMP resolves select() with the option label (string), not an index.
+    // Accept both string-label and numeric-index for robustness across hosts.
+    if (choice === t.allowOnce || choice === 0) return { ok: true, remember: "none" };
+    if (cacheable && (choice === t.sessionAllow || choice === 1)) {
+      return { ok: true, remember: "session" };
+    }
+    if (cacheable && scope === "both" && (choice === t.permanentAllow || choice === 2)) {
+      return { ok: true, remember: "permanent" };
+    }
+    // Undefined / null / deny label / anything else → deny (fail-closed).
+    return { ok: false, remember: "none" };
+  } catch {
+    // Host cancellation, timeout, and dialog transport failures deny.
+    return { ok: false, remember: "none" };
   }
-  // Undefined / null / deny label / anything else → deny (fail-closed).
-  return { ok: false, remember: "none" };
 }

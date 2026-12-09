@@ -13,6 +13,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionCtx, AgentToolResult, DangerAnalysis, ZodLike } from "./types";
 import { ToolGate, type ToolUpdateCallback } from "./gate";
+import { canAskUser } from "./approval";
 import { analyzeBashOperation, analyzeCommand } from "./behaviors";
 import { makeLabel } from "./i18n";
 import { resolveFilesystemPathCandidates } from "./paths";
@@ -471,7 +472,7 @@ export class BashToolGate extends ToolGate {
     const analysisCwd = resolveRequestedCwd(requestedCwd, sessionBase);
     const analysis = leadingUnresolved || isUnresolvedCwd(analysisCwd)
       ? analyzeCommand(subject)
-      : analyzeBashOperation(subject, analysisCwd, sessionCwd, { hasUI: ctx.hasUI });
+      : analyzeBashOperation(subject, analysisCwd, sessionCwd, { hasUI: canAskUser(ctx) });
 
     let hardBlocked = analysis.hardBlocked;
     let denyTier = analysis.denyTier;
@@ -512,12 +513,12 @@ export class BashToolGate extends ToolGate {
         if (!absoluteTarget) continue;
         // Once the relative chain is unknown, an absolute cd can still enter
         // a sensitive directory and must be checked independently.
-        merge(analyzeBashOperation("", resolveCwdCandidate(target, sessionCwd), sessionCwd, { hasUI: ctx.hasUI }));
+        merge(analyzeBashOperation("", resolveCwdCandidate(target, sessionCwd), sessionCwd, { hasUI: canAskUser(ctx) }));
         continue;
       }
       const resolved = resolveCwdCandidate(path.resolve(currentCwd, target), currentCwd);
       // Missing sensitive targets must not downgrade to a generic confirmation.
-      merge(analyzeBashOperation("", resolved, sessionCwd, { hasUI: ctx.hasUI }));
+      merge(analyzeBashOperation("", resolved, sessionCwd, { hasUI: canAskUser(ctx) }));
       if (isUnresolvedCwd(resolved) || !isExistingDirectory(resolved)) {
         chainTrusted = false;
         continue;

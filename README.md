@@ -56,12 +56,12 @@ Two approval modes:
 
 | Mode | Dangerous operations |
 |---|---|
-| `interactive` (default) | Model analysis is shown in a dialog; you choose session-allow / permanent-allow / deny. A missing verdict is shown in the dialog; the decision still belongs to you |
-| `auto` | A valid model verdict decides: block or execute. No dialogs for automatic decisions (non-blocking notifications only); without a valid verdict, non-confirmation deny-tier operations (e.g. force-push to a protected branch) block outright, other operations ask you in a UI session and block headless |
+| `interactive` (default) | Model analysis is shown in a dialog; the default choice is **Allow once**, with session-allow / permanent-allow available only for cacheable operations. A missing verdict is shown in the dialog; the decision still belongs to you |
+| `auto` | A valid model verdict decides: block or execute. With `autoOnBlock: "prompt"`, an attended UI session turns model blocks and no-verdict deny-tier blocks into an **Allow once / Deny** dialog; the default `"block"` preserves automatic blocking |
 
 Configured protected-path writes go through the same flow: model analysis first, then the interactive dialog or a valid auto verdict. Matching a protected path is not by itself a mandatory human prompt. Recognized high-risk process launches, recursive force deletes, sensitive working directories, writes to system-sensitive files/devices, and system account-file references in Bash commands or spawned Eval arguments are hard-blocked.
 
-Headless/subagent sessions have no human to ask. Interactive mode blocks reviewable operations. Auto mode uses valid model verdicts only when `autoInHeadless` is enabled; with no valid verdict — or when `autoInHeadless` is disabled — the operation is blocked.
+Headless/subagent sessions have no human to ask. Sessions are also unattended when `OMP_UNATTENDED=1`, `OMP_SESSION_ROLE=worker`, or an Orca `ORCA_DISPATCH_ID` / `ORCA_TASK_ID` is present. Interactive mode blocks reviewable operations. Auto mode uses valid model verdicts only when `autoInHeadless` is enabled; with no valid verdict — or when `autoInHeadless` is disabled — the operation is blocked. No unattended path calls a dialog. Blocks that need a human return `details.code = "NEEDS_APPROVAL"` with behavior labels, model evidence, and instructions to use orchestration `ask` with a five-part approval card rather than pasting commands into an external terminal. Hosts limited to the `tool_call` event receive the same classification as a `[NEEDS_APPROVAL]` prefix at the start of the block `reason`; direct `BashToolGate` / `EvalToolGate` results retain structured `details.code`.
 
 Switch at runtime from the TUI (or RPC client) — no restart needed, and the choice persists:
 
@@ -79,6 +79,7 @@ The current mode is also shown as a persistent status-bar chip. The command writ
 Auto-mode decision rules:
 
 - A valid model verdict is required for an automatic decision: a parseable `risk` and/or `recommend`. `recommend: "deny"` blocks; `risk` at or above `autoBlockRisk` blocks; `risk=high` but `recommend=allow` blocks (the stricter signal wins — command text is untrusted input).
+- `autoOnBlock: "prompt"` applies only to foreground attended sessions. Model-block and no-verdict deny-tier escalations bypass all allow-list reads/writes and show only **Allow once / Deny**, so allowing the same command again requires another review.
 - Confirmation-required operations — protected-path writes, an unresolved working directory, unterminated heredocs, computed write targets, dynamic host-tool dispatch, external `%run`/`%load` sources — also follow the model verdict in auto mode with a UI: `allow` executes without a dialog, but a `block` verdict or no verdict at all still asks you (the dialog includes the model analysis when present). The model never gets an automatic veto over these operations and the user never loses the decision entry point; the final denial stays with you. Headless sessions keep the fail-closed behavior: these operations block before any model call.
 - No valid verdict (model chain failure, invalid answer, timeout, cancellation, or `llmAnalysis: false`): non-confirmation deny-tier operations block outright; everything else — including confirmation-required operations such as Bash commands with an unresolved working directory — is asked in a UI session and blocked without one. There is no regex fallback and no automatic allow.
 - Auto-mode approvals are **not** written to the allow-list (model verdicts can change; remembered approvals should stay human decisions).
@@ -190,15 +191,16 @@ OMP Eval's `write(path, content)` helper writes directly from the retained runti
 
 ### 5. Decision memory
 
-The interactive dialog offers three choices (two for eval):
+The interactive dialog puts **Allow once** first and focuses it by default. Ordinary cacheable operations also offer session and permanent choices; Eval, inline interpreters, privileged execution, confirmation-required operations, and model-block/deny-tier escalations offer only **Allow once / Deny**.
 
 | Option | Storage | Lifetime |
 |---|---|---|
+| Allow once | — | One execution; no allow-list read or write for non-cacheable operations |
 | Allow for this session | In-memory `Set<string>` | Cleared on restart |
 | Always allow | `~/.omp/agent/smart-approve-allow.json` | Persists across restarts |
 | Deny | — | Blocks the operation |
 
-Keys are scoped to `tool + normalized-content + cwd`, so the same command in a different project still triggers review. When the UI doesn't support `select`, it degrades to a simple `confirm` (two-way).
+Keys are scoped to `profile + tool + normalized-content + cwd`, so another project or permission profile cannot inherit the grant. The profile comes from `OMP_PROFILE`, `PI_PROFILE`, or the Orca source agent directory (default: `default`). Standard profile directories map to their profile name; custom source directories use a unique `dir:<canonicalPath>` identity. Permanent grants are merged under an inter-process lock and atomically replaced while preserving the existing file mode (new files default to `0600`). Dialog cancellation, timeout, and exceptions fail closed. When the UI doesn't support `select`, the dialog degrades to a simple two-way `confirm`.
 
 Remembered decisions are checked before model analysis; hard blocks always win over them. Operations whose actual target depends on runtime state (an unresolved working directory, a dynamically dispatched host tool, a write target that cannot be resolved statically, or `%run`/`%load` source that can change) are still reviewed but do not offer a remembered decision, and existing remembered entries do not cover them.
 
@@ -206,6 +208,7 @@ Remembered decisions are checked before model analysis; hard blocks always win o
 
 Always hard-blocked — no LLM review, no dialog, no allow-list override. Bash rules apply to command text; Eval launch/payload rules apply when process-spawn intent is detected.
 
+- Approval-control self-writes: `smart-approve.json`, `smart-approve-allow.json`, `tg-approval-deliver.py`, `tg-approval-lookup.py`, `*approval-ledger*`, and `~/.orca/**`; direct file tools, Bash modifications/redirections, Eval writes, and symlink aliases are blocked before review
 - High-risk executables (`osascript`, `sudo`, `ssh`, `scp`, `nc`/`netcat`/`ncat`, `socat`, `telnet`, `openssl`, `curl`, `wget`)
 - Interpreters invoked with inline-code flags (`-c`, `-e`, `-i`, `--eval`, `--command`)
 - Recursive force delete (`rm -rf` variants, including `rm -r -f` and long forms)
@@ -284,6 +287,7 @@ Config lives at `~/.omp/agent/smart-approve.json` (or `~/.pi/agent/smart-approve
   "enabled": true,
   "mode": "interactive",
   "autoBlockRisk": "high",
+  "autoOnBlock": "block",
   "autoInHeadless": false,
   "coverage": { "eval": true },
   "protectedPaths": [
@@ -318,8 +322,9 @@ The legacy `coverage.hub` key is ignored. `autoFallback` is a legacy key: it is 
 | Field | Default | Description |
 |---|---|---|
 | `enabled` | `true` | Master switch |
-| `mode` | `"interactive"` | `"interactive"` (model recommendation + dialog) or `"auto"` (valid model verdict decides, no dialogs). Switchable at runtime via `/smart-approve` |
+| `mode` | `"interactive"` | `"interactive"` (model recommendation + dialog) or `"auto"` (valid model verdict decides; `autoOnBlock` controls attended block fallback). Switchable at runtime via `/smart-approve` |
 | `autoBlockRisk` | `"high"` | Auto mode: a valid model verdict with risk at or above this level blocks (`"high"` or `"medium"`) |
+| `autoOnBlock` | `"block"` | Auto mode: `"prompt"` turns model blocks and no-verdict deny-tier blocks into one-time attended dialogs; `"block"` preserves automatic blocking |
 | `autoInHeadless` | `false` | Auto mode in headless/subagent sessions: a valid model verdict may decide. With no valid verdict, the operation is blocked |
 | `coverage.eval` | `true` | Enable Eval analysis when the host exposes an Eval tool |
 | `protectedPaths` | 20+ built-in patterns | Glob patterns checked for write/edit/apply_patch/ast_edit and literal Eval helper writes. A match enters the normal review flow; system-sensitive files/devices remain hard-blocked even when empty |

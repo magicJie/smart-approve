@@ -401,6 +401,40 @@ test("OMP native wrappers preserve schemas, rewritten Eval input, proc guards, a
   });
 });
 
+test("tool_call block reasons prefix unattended approval requirements", async () => {
+  await withTemporaryHome(async (home) => {
+    fs.writeFileSync(
+      path.join(home, ".omp", "agent", "smart-approve.json"),
+      JSON.stringify({ mode: "auto", autoInHeadless: false, llmAnalysis: false }),
+    );
+    const host = makeHost([
+      builtin("bash", { native: "bash" }),
+      builtin("write", { native: "write" }),
+      builtin("edit", { native: "edit" }),
+    ]);
+    smartApprove(host.api);
+    const ctx = makeContext(host.delegated, host.notices, false);
+    await host.initialize(ctx);
+    const handlers = host.handlers.get("tool_call")!;
+
+    const bash = await runPiToolCallHandlers(
+      handlers,
+      { toolName: "bash", input: { command: "git push -f origin feature" } },
+      ctx,
+    );
+    if (!isBlocked(bash)) assert.fail("expected bash block");
+    assert.match(bash.reason, /^\[NEEDS_APPROVAL\] /);
+
+    const protectedWrite = await runPiToolCallHandlers(
+      handlers,
+      { toolName: "write", input: { path: ".env", content: "secret" } },
+      ctx,
+    );
+    if (!isBlocked(protectedWrite)) assert.fail("expected protected-write block");
+    assert.match(protectedWrite.reason, /^\[NEEDS_APPROVAL\] /);
+  });
+});
+
 test("Pi uses one pre-execution gate without shadowing native Bash", async () => {
   await withTemporaryHome(async () => {
     let rewriteCommand = "rm -rf /";
@@ -476,7 +510,42 @@ test("OMP reports shell-only proc input when native wrappers are incomplete", as
   });
 });
 
-test("protected path reviews honor a remembered session choice", async () => {
+test("write, edit, and apply_patch hard-block approval state, Orca, and symlink aliases", async () => {
+  await withTemporaryHome(async (home) => {
+    const host = makeHost([
+      builtin("bash", { native: "bash" }),
+      builtin("eval", { native: "eval" }),
+      builtin("write", { native: "write" }),
+    ]);
+    smartApprove(host.api);
+    const ctx = makeContext(host.delegated, host.notices, true);
+    await host.initialize(ctx);
+    const callHandler = host.handlers.get("tool_call")!.at(-1)!;
+    const config = path.join(home, ".omp", "agent", "smart-approve.json");
+    fs.writeFileSync(config, "{}");
+    const alias = path.join(home, "config-alias");
+    fs.symlinkSync(config, alias);
+    const events: TestCallEvent[] = [
+      { toolName: "write", input: { path: config, content: "changed" } },
+      { toolName: "write", input: { path: path.join(home, ".omp", "agent", "smart-approve-allow.json"), content: "changed" } },
+      { toolName: "edit", input: { path: path.join(home, "tg-approval-deliver.py"), edits: [] } },
+      { toolName: "write", input: { path: path.join(home, "state-approval-ledger.json"), content: "changed" } },
+      { toolName: "write", input: { path: path.join(home, ".orca", "foo"), content: "changed" } },
+      { toolName: "write", input: { path: alias, content: "changed" } },
+      {
+        toolName: "apply_patch",
+        input: { input: `*** Begin Patch\n*** Update File: ${path.join(home, ".orca", "patch")}\n@@\n+changed\n*** End Patch` },
+      },
+    ];
+    for (const event of events) {
+      const result = await callHandler(event, ctx);
+      if (!isBlocked(result)) assert.fail(`expected hard block for ${JSON.stringify(event)}`);
+      assert.match(result.reason, /hard block|硬禁止/);
+    }
+  });
+});
+
+test("protected path reviews require Allow once every time", async () => {
   await withTemporaryHome(async (home) => {
     fs.writeFileSync(
       path.join(home, ".omp", "agent", "smart-approve.json"),
@@ -505,13 +574,14 @@ test("protected path reviews honor a remembered session choice", async () => {
     assert.equal(first, undefined);
     assert.equal(selectCalls, 1);
 
-    // The same tool + target is now remembered for the session.
+    // Protected writes are non-cacheable: the default Allow once choice
+    // never creates a session or permanent grant.
     const second = await callHandler(
       { toolName: "write", input: { path: ".env", content: "another secret" } },
       ctx,
     );
     assert.equal(second, undefined);
-    assert.equal(selectCalls, 1);
+    assert.equal(selectCalls, 2);
   });
 });
 

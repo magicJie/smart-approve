@@ -683,6 +683,27 @@ test("marks non-literal Eval write targets as unresolved", () => {
   });
 });
 
+test("marks concatenated and interpolated Eval write paths dynamic instead of keeping literal prefixes", () => {
+  for (const code of [
+    'await write("reports/" + name, content)',
+    "await write('reports/' + name, content)",
+    'await write(`reports/${name}`, content)',
+  ]) {
+    assert.deepEqual(extractEvalWriteTargets(code), {
+      paths: [],
+      dynamic: true,
+      cwdPaths: [],
+      cwdDynamic: false,
+    }, code);
+  }
+  assert.deepEqual(extractEvalWriteTargets('await write("reports/static.txt", content)'), {
+    paths: ["reports/static.txt"],
+    dynamic: false,
+    cwdPaths: [],
+    cwdDynamic: false,
+  });
+});
+
 test("extracts object-form tool.write targets without treating virtual destinations as files", () => {
   assert.deepEqual(
     extractEvalWriteTargets(

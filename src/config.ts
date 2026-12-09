@@ -16,6 +16,7 @@ import { DEFAULT_PROTECTED_PATHS } from "./paths";
 export type ApprovalMode = "interactive" | "auto";
 export type AutoFallback = "regex" | "block";
 export type AutoBlockRisk = "high" | "medium";
+export type AutoOnBlock = "prompt" | "block";
 
 export interface SmartApproveConfig {
   enabled: boolean;
@@ -23,6 +24,9 @@ export interface SmartApproveConfig {
   mode: ApprovalMode;
   /** Auto mode: AI verdict at or above this risk level blocks. */
   autoBlockRisk: AutoBlockRisk;
+  /** Auto mode: model blocks and no-verdict deny tiers may ask an attended
+   *  user ("prompt") or retain the legacy structured block ("block"). */
+  autoOnBlock: AutoOnBlock;
   /** Auto mode: legacy compatibility key for LLM-chain failure behavior.
    *  The unified approval flow no longer auto-allows operations without a
    *  usable verdict: a UI session asks the user, and a headless session
@@ -64,6 +68,7 @@ const DEFAULT_CONFIG: SmartApproveConfig = {
   enabled: true,
   mode: "interactive",
   autoBlockRisk: "high",
+  autoOnBlock: "block",
   autoFallback: "regex",
   autoInHeadless: false,
   coverage: { eval: true },
@@ -90,6 +95,7 @@ function mergeConfig(user: unknown): SmartApproveConfig {
     enabled: typeof u.enabled === "boolean" ? u.enabled : DEFAULT_CONFIG.enabled,
     mode: u.mode === "auto" ? "auto" : DEFAULT_CONFIG.mode,
     autoBlockRisk: u.autoBlockRisk === "medium" ? "medium" : DEFAULT_CONFIG.autoBlockRisk,
+    autoOnBlock: u.autoOnBlock === "prompt" ? "prompt" : DEFAULT_CONFIG.autoOnBlock,
     autoFallback: u.autoFallback === "block" ? "block" : DEFAULT_CONFIG.autoFallback,
     autoInHeadless: typeof u.autoInHeadless === "boolean"
       ? u.autoInHeadless
@@ -126,7 +132,7 @@ export function getConfigDir(): string {
 
 /** Keys that may be changed at runtime (written back to disk on persist). */
 const PERSISTABLE_KEYS: readonly (keyof SmartApproveConfig)[] = [
-  "mode", "autoBlockRisk", "autoFallback", "autoInHeadless", "coverage",
+  "mode", "autoBlockRisk", "autoOnBlock", "autoFallback", "autoInHeadless", "coverage",
 ];
 
 /**

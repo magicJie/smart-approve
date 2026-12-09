@@ -145,6 +145,10 @@ export interface HostModelRegistry {
   ) => Promise<Record<string, string> | undefined>;
 }
 
+export interface DialogOptions {
+  signal?: AbortSignal;
+}
+
 export interface ExtensionCtx {
   hasUI: boolean;
   cwd?: string;
@@ -158,10 +162,14 @@ export interface ExtensionCtx {
     getSessionId?: () => string | undefined;
   };
   ui: {
-    confirm: (title: string, body: string) => Promise<boolean>;
+    confirm: (title: string, body: string, options?: DialogOptions) => Promise<boolean>;
     // OMP's ui.select resolves with the chosen option's label (string), not a
     // numeric index. In no-UI/headless contexts it resolves with undefined.
-    select?: (title: string, choices: string[]) => Promise<string | number | undefined>;
+    select?: (
+      title: string,
+      choices: string[],
+      options?: DialogOptions,
+    ) => Promise<string | number | undefined>;
     setStatus: (id: string, text: string | undefined) => void;
     notify?: (msg: string, level: "info" | "warning") => void;
   };
@@ -230,6 +238,8 @@ export interface DangerAnalysis {
 
 /** A persisted or in-memory allow-list decision. */
 export interface AllowEntry {
+  /** Permission profile that created the grant; legacy entries are "default". */
+  profile?: string;
   /** "bash", "write", or "edit". */
   tool: string;
   /** Normalized command (for bash) or resolved path (for write/edit). */

@@ -9,9 +9,10 @@
  * retained kernels, output truncation and cancellation semantics.
  */
 import * as path from "node:path";
-import { resolveFilesystemPathCandidates } from "./paths.ts";
+import { isSelfPrivilegeWriteTarget, resolveFilesystemPathCandidates } from "./paths.ts";
 
 import type { ExtensionCtx, AgentToolResult, HostToolInfo, ZodLike } from "./types";
+import { canAskUser } from "./approval.ts";
 import { ToolGate, type ToolUpdateCallback } from "./gate";
 import {
   EvalCodeBehaviorAnalyzer,
@@ -20,7 +21,7 @@ import {
   type EvalHostToolContext,
 } from "./eval-analyzer.ts";
 import { makeLabel } from "./i18n.ts";
-import { isSensitiveWorkingDirectory } from "./behaviors.ts";
+import { isSensitiveWorkingDirectory, labelForBehavior } from "./behaviors.ts";
 import { isUnresolvedCwd, UNRESOLVED_CWD } from "./bash-tool.ts";
 
 /** Derive the Eval MCP surface from the live session-tool inventory.  OMP
@@ -107,7 +108,7 @@ export class EvalToolGate extends ToolGate {
       cwd,
       sessionCwd,
       this.hostToolContext(),
-      ctx.hasUI,
+      canAskUser(ctx),
     );
     const writeTargets = extractEvalWriteTargets(subject, language);
     const hostToolTargets = writeTargets.hostToolTargets ?? [];
@@ -178,6 +179,14 @@ export class EvalToolGate extends ToolGate {
       );
       const normalizedCandidates = candidates.map((candidate) => candidate.replace(/\\/g, "/"));
       if (
+        isSelfPrivilegeWriteTarget(target, unresolvedCwd ? sessionCwd : cwd) ||
+        candidates.some((candidate) =>
+          isSelfPrivilegeWriteTarget(candidate, unresolvedCwd ? sessionCwd : cwd)
+        )
+      ) {
+        behaviors.add("self-privilege-write");
+        hardBlocked = true;
+      } else if (
         normalizedCandidates.some((normalized) =>
           /^(?:\/private)?\/etc\/(?:passwd|shadow|sudoers|hosts)(?:$|[./])/i.test(normalized) ||
           /^\/dev\/(?:sd[a-z]\d*|nvme\d+(?:n\d+)?(?:p\d+)?|disk\d+(?:s\d+)?|hd[a-z]\d*|vd[a-z]\d*|xvd[a-z]\d*|mmcblk\d+(?:p\d+)?|mapper\/[^/]+|md\d+|sg\d+|st\d+|nst\d+)$/i.test(normalized)
@@ -216,6 +225,9 @@ export class EvalToolGate extends ToolGate {
         "Eval code changes to a sensitive working directory",
         "Eval 代码切换到敏感工作目录",
       ));
+    }
+    if (behaviors.has("self-privilege-write")) {
+      labels.push(labelForBehavior("self-privilege-write"));
     }
     if (behaviors.has("eval-protected-file-write")) {
       labels.push(makeLabel("Writes a protected file from Eval code", "Eval 代码写入受保护文件"));

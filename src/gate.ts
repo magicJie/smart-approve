@@ -181,6 +181,13 @@ export abstract class ToolGate {
         cwd: effectiveCwd,
         analysisCwd: this.analysisCwd(params, ctx),
         rememberScope: this.rememberScope,
+        cacheable: this.toolName !== "eval" &&
+          analysis.requiresConfirmation !== true &&
+          !analysis.behaviors.some((behavior) =>
+            behavior === "interpreter-inline-execution" ||
+            behavior === "eval" ||
+            behavior === "privileged-exec"
+          ),
         requiresConfirmation: analysis.requiresConfirmation === true,
         denyTier: analysis.denyTier,
       },

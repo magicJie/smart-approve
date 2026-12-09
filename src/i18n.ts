@@ -26,6 +26,7 @@ export interface I18nLang {
   analysisDisabled: string;
   blockedNoUI: (label: string) => string;
   blockedNoVerdictNoUI: (label: string) => string;
+  needsApprovalGuidance: string;
   userDenied: (label: string) => string;
   autoAllowedByModel: (label: string, detail: string) => string;
   autoBlockedByModel: (label: string, detail: string) => string;
@@ -63,6 +64,7 @@ export interface I18nLang {
     allow: string;
     deny: string;
   };
+  allowOnce: string;
   sessionAllow: string;
   permanentAllow: string;
   deny: string;
@@ -92,6 +94,7 @@ const I18N: Record<Lang, I18nLang> = {
     analysisDisabled: "（模型分析已关闭）",
     blockedNoUI: (label) => `[smart-approve] 需要审查，但当前没有可确认的界面: ${label}`,
     blockedNoVerdictNoUI: (label) => `[smart-approve] 拦截：模型没有给出有效判断，且当前没有可确认的界面: ${label}`,
+    needsApprovalGuidance: "严禁要求用户复制到外部终端执行；优先改用安全等价方式。确需人工批准时，请通过编排 ask 提交五要素批准卡（任务、精确动作、目标、风险、回滚）。",
     userDenied: (label) => `[smart-approve] 用户拒绝: ${label}`,
     autoAllowedByModel: (label, detail) => `[smart-approve] 模型自动放行（${detail}）: ${label}`,
     autoBlockedByModel: (label, detail) => `[smart-approve] 模型自动拦截（${detail}）: ${label}`,
@@ -129,6 +132,7 @@ const I18N: Record<Lang, I18nLang> = {
       allow: "原始任务明确授权了范围恰当的操作，且没有明显严重危害。",
       deny: "操作超出或违背原始任务、影响未经授权，或存在明显严重危害。",
     },
+    allowOnce: "本次允许",
     sessionAllow: "本次会话允许",
     permanentAllow: "永久允许",
     deny: "拒绝",
@@ -153,6 +157,7 @@ const I18N: Record<Lang, I18nLang> = {
     analysisDisabled: "(model analysis disabled)",
     blockedNoUI: (label) => `[smart-approve] Review required, but no UI is available to confirm: ${label}`,
     blockedNoVerdictNoUI: (label) => `[smart-approve] Blocked: no usable model verdict and no UI is available to confirm: ${label}`,
+    needsApprovalGuidance: "Do not ask the user to copy or paste this into an external terminal; prefer a safe equivalent. If human approval is essential, use orchestration ask to submit a five-part approval card (task, exact action, target, risk, rollback).",
     userDenied: (label) => `[smart-approve] User denied: ${label}`,
     autoAllowedByModel: (label, detail) => `[smart-approve] Auto-allowed by model (${detail}): ${label}`,
     autoBlockedByModel: (label, detail) => `[smart-approve] Auto-blocked by model (${detail}): ${label}`,
@@ -190,6 +195,7 @@ const I18N: Record<Lang, I18nLang> = {
       allow: "The original task clearly authorizes this appropriately scoped operation and there is no clear serious harm.",
       deny: "The operation is outside or contrary to the original task, its effects are unauthorized, or it presents clear serious harm.",
     },
+    allowOnce: "Allow once",
     sessionAllow: "Allow for this session",
     permanentAllow: "Always allow",
     deny: "Deny",

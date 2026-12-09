@@ -23,6 +23,7 @@ function makeConfig(overrides: Partial<SmartApproveConfig> = {}): SmartApproveCo
     enabled: true,
     mode: "interactive",
     autoBlockRisk: "high",
+    autoOnBlock: "block",
     autoFallback: "regex",
     autoInHeadless: false,
     coverage: { eval: true },
@@ -41,6 +42,7 @@ function makeConfig(overrides: Partial<SmartApproveConfig> = {}): SmartApproveCo
 interface Calls {
   delegate: number;
   analyze: number;
+  allowChecks: number;
   notify: string[];
   session: string[];
   permanent: string[];
@@ -63,6 +65,8 @@ interface HarnessOptions {
   isAllowed?: boolean;
   analyzeResult?: RiskAnalysis | null;
   analyzeThrows?: boolean;
+  selectThrows?: boolean;
+  confirmThrows?: boolean;
   hostTools?: readonly HostToolInfo[];
 }
 
@@ -74,6 +78,7 @@ function makeHarness(
   const calls: Calls = {
     delegate: 0,
     analyze: 0,
+    allowChecks: 0,
     notify: [],
     session: [],
     permanent: [],
@@ -86,8 +91,10 @@ function makeHarness(
     deps: {
       config,
       allowList: {
-        isAllowed: (tool: string, key: string, cwd: string) =>
-          opts.isAllowed === true || remembered.has(keyOf(tool, key, cwd)),
+        isAllowed: (tool: string, key: string, cwd: string) => {
+          calls.allowChecks += 1;
+          return opts.isAllowed === true || remembered.has(keyOf(tool, key, cwd));
+        },
         rememberSession: (tool: string, key: string, cwd: string) => {
           remembered.add(keyOf(tool, key, cwd));
           calls.session.push(`${tool}:${key}:${cwd}`);
@@ -125,12 +132,14 @@ function makeHarness(
       ui: {
         confirm: async (title: string, body: string) => {
           calls.confirmBodies.push(title + "\n\n" + body);
+          if (opts.confirmThrows) throw new Error("dialog cancelled");
           return harness.confirmResult;
         },
         select: async (title: string, choices: string[]) => {
           harness.selectChoices = [choices];
           harness.selectTitle = title;
           calls.selectBodies.push(title);
+          if (opts.selectThrows) throw new Error("dialog timed out");
           return harness.selectResult;
         },
         setStatus: () => undefined,
@@ -161,6 +170,25 @@ function run(
   return new gate(h.deps).execute(params, signal, undefined, h.ctx);
 }
 
+async function withEnvironment<T>(
+  values: Record<string, string | undefined>,
+  action: () => Promise<T>,
+): Promise<T> {
+  const previous = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    return await action();
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
 function blockedLabel(r: AgentToolResult): string {
   const m = r.content[0].text.match(/^Blocked: (.+)\n/);
   assert.ok(m, `no Blocked label in: ${r.content[0].text}`);
@@ -172,6 +200,23 @@ function reasonOf(r: AgentToolResult): unknown {
     return r.details.reason;
   }
   return undefined;
+}
+
+function codeOf(r: AgentToolResult): unknown {
+  if (r.details && typeof r.details === "object" && "code" in r.details) {
+    return r.details.code;
+  }
+  return undefined;
+}
+
+function assertNeedsApproval(r: AgentToolResult, reason: string): void {
+  assert.equal(codeOf(r), "NEEDS_APPROVAL");
+  assert.equal(reasonOf(r), reason);
+  const details = r.details;
+  assert.ok(details !== null && typeof details === "object");
+  assert.equal("blocked" in details ? details.blocked : undefined, true);
+  assert.ok("behaviors" in details && Array.isArray(details.behaviors));
+  assert.match(r.content[0].text, /external terminal/i);
 }
 
 // ── BashToolGate ─────────────────────────────────────────────────────
@@ -247,7 +292,7 @@ test("bash: literal cd segments entering sensitive directories are reviewable", 
     "cd -- /etc && touch marker",
   ]) {
     const h = makeHarness();
-    h.selectResult = h.deps.t.sessionAllow;
+    h.selectResult = h.deps.t.allowOnce;
     const r = await run(BashToolGate, h, { command });
     assert.equal(r.content[0].text, "native-run", command);
     assert.equal(h.calls.delegate, 1, command);
@@ -290,7 +335,7 @@ test("bash: escaped HOME is unresolved, while single-quoted HOME stays literal",
     command: "cd \\$HOME/.ssh && echo safe",
   });
   assert.equal(denied.isError, true);
-  assert.deepEqual(denied.details, { blocked: true, reason: "no-ui" });
+  assertNeedsApproval(denied, "no-ui");
   assert.equal(escapedHome.calls.delegate, 0);
 });
 
@@ -311,16 +356,17 @@ test("bash: symlinked cwd aliases are canonicalized before sensitivity analysis"
 test("bash: unresolved dynamic cwd is model-reviewed but never remembered", async () => {
   const command = 'cd "$WORKING_DIR" && echo safe';
   const interactive = makeHarness();
+  interactive.selectResult = "Allow once";
   const confirmed = await run(BashToolGate, interactive, { command });
   // Success delegates and returns the native result, whose isError is optional.
   assert.notEqual(confirmed.isError, true, confirmed.content[0].text);
   assert.equal(interactive.calls.analyze, 1);
   assert.equal(interactive.calls.delegate, 1);
-  // Unresolved cwd is not a stable memory key: no select, no remembered approval.
-  assert.equal(interactive.selectChoices, null);
+  // Unresolved cwd is not a stable memory key: one-time choices only.
+  assert.deepEqual(interactive.selectChoices?.[0], ["Allow once", "Deny"]);
   assert.equal(interactive.calls.session.length, 0);
-  assert.match(interactive.calls.confirmBodies[0], /cannot be resolved without running the shell/);
-  assert.match(interactive.calls.confirmBodies[0], /Decision source: model analysis/);
+  assert.match(interactive.calls.selectBodies[0], /cannot be resolved without running the shell/);
+  assert.match(interactive.calls.selectBodies[0], /Decision source: model analysis/);
 
   const deniedHarness = makeHarness();
   deniedHarness.confirmResult = false;
@@ -332,14 +378,14 @@ test("bash: unresolved dynamic cwd is model-reviewed but never remembered", asyn
   const headless = makeHarness({}, { hasUI: false, isAllowed: true });
   const blocked = await run(BashToolGate, headless, { command });
   assert.equal(blocked.isError, true);
-  assert.deepEqual(blocked.details, { blocked: true, reason: "no-ui" });
+  assertNeedsApproval(blocked, "no-ui");
   assert.equal(headless.calls.analyze, 0);
   assert.equal(headless.calls.delegate, 0);
 
   const dynamicParam = makeHarness({}, { hasUI: false });
   const deniedParam = await run(BashToolGate, dynamicParam, { command: "ls", cwd: "$WORKING_DIR" });
   assert.equal(deniedParam.isError, true);
-  assert.deepEqual(deniedParam.details, { blocked: true, reason: "no-ui" });
+  assertNeedsApproval(deniedParam, "no-ui");
   assert.equal(dynamicParam.calls.delegate, 0);
 });
 
@@ -361,12 +407,13 @@ test("bash: auto mode lets the model resolve confirmation-required commands", as
     { mode: "auto" },
     { analyzeResult: { risk: "high", recommend: "allow" } },
   );
+  blocked.selectResult = "Allow once";
   const reviewed = await run(BashToolGate, blocked, { command });
   assert.equal(reviewed.content[0].text, "native-run");
   assert.equal(blocked.calls.delegate, 1);
-  assert.equal(blocked.calls.confirmBodies.length, 1);
-  assert.match(blocked.calls.confirmBodies[0], /Risk: high/);
-  assert.match(blocked.calls.confirmBodies[0], /Decision source: model analysis/);
+  assert.equal(blocked.calls.selectBodies.length, 1);
+  assert.match(blocked.calls.selectBodies[0], /Risk: high/);
+  assert.match(blocked.calls.selectBodies[0], /Decision source: model analysis/);
 
   const vetoed = makeHarness(
     { mode: "auto" },
@@ -375,24 +422,25 @@ test("bash: auto mode lets the model resolve confirmation-required commands", as
   vetoed.confirmResult = false;
   const denied = await run(BashToolGate, vetoed, { command });
   assert.equal(denied.isError, true);
-  assert.equal(vetoed.calls.confirmBodies.length, 1);
+  assert.equal(vetoed.calls.selectBodies.length, 1);
   assert.equal(vetoed.calls.delegate, 0);
 
   // No usable verdict: even though unresolved cwd is deny-tier,
   // confirmation-required operations fall back to the human (plan A) —
   // the user keeps the decision entry point.
   const noVerdict = makeHarness({ mode: "auto" }, { analyzeResult: null });
+  noVerdict.selectResult = "Allow once";
   const noVerdictResult = await run(BashToolGate, noVerdict, { command });
   assert.equal(noVerdictResult.content[0].text, "native-run");
-  assert.equal(noVerdict.calls.confirmBodies.length, 1);
-  assert.match(noVerdict.calls.confirmBodies[0], /no usable model verdict/);
+  assert.equal(noVerdict.calls.selectBodies.length, 1);
+  assert.match(noVerdict.calls.selectBodies[0], /no usable model verdict/);
   assert.equal(noVerdict.calls.delegate, 1);
 
   const noVerdictDenied = makeHarness({ mode: "auto" }, { analyzeResult: null });
   noVerdictDenied.confirmResult = false;
   const noVerdictDeniedResult = await run(BashToolGate, noVerdictDenied, { command });
   assert.equal(noVerdictDeniedResult.isError, true);
-  assert.equal(noVerdictDenied.calls.confirmBodies.length, 1);
+  assert.equal(noVerdictDenied.calls.selectBodies.length, 1);
   assert.equal(noVerdictDenied.calls.delegate, 0);
 
   // No verdict + behavioral deny tier on a confirmation-required command
@@ -419,6 +467,169 @@ test("bash: auto mode lets the model resolve confirmation-required commands", as
   assert.match(denyTierAllowed.calls.notify[0], /Auto-allowed/);
 });
 
+test("bash: worker UI with autoInHeadless=false blocks before model analysis", async () => {
+  await withEnvironment({ OMP_SESSION_ROLE: "worker" }, async () => {
+    const h = makeHarness({ mode: "auto", autoInHeadless: false });
+    const r = await run(BashToolGate, h, { command: "git push -f origin feature" });
+    assert.equal(r.isError, true);
+    assert.equal(codeOf(r), "NEEDS_APPROVAL");
+    assert.equal(h.calls.analyze, 0);
+    assert.equal(h.calls.delegate, 0);
+    assert.equal(h.calls.selectBodies.length, 0);
+  });
+});
+
+test("bash and eval use effective attended state for shutdown confirmation", async () => {
+  await withEnvironment({ OMP_SESSION_ROLE: "worker" }, async () => {
+    const bash = makeHarness({ mode: "auto", autoInHeadless: true });
+    const bashResult = await run(BashToolGate, bash, { command: "shutdown -h now" });
+    assert.equal(codeOf(bashResult), "NEEDS_APPROVAL");
+    assert.equal(bash.calls.analyze, 0);
+    assert.equal(bash.calls.delegate, 0);
+
+    const evaluation = makeHarness({ mode: "auto", autoInHeadless: true });
+    const evalResult = await run(EvalToolGate, evaluation, {
+      language: "js",
+      code: "await Bun.$`shutdown -h now`",
+    });
+    assert.equal(codeOf(evalResult), "NEEDS_APPROVAL");
+    assert.equal(evaluation.calls.analyze, 0);
+    assert.equal(evaluation.calls.delegate, 0);
+  });
+});
+
+test("bash: every unattended marker blocks model vetoes without a dialog", async () => {
+  for (const values of [
+    { OMP_UNATTENDED: "1" },
+    { OMP_SESSION_ROLE: "worker" },
+    { ORCA_DISPATCH_ID: "ctx-test" },
+    { ORCA_TASK_ID: "task-test" },
+  ]) {
+    await withEnvironment(values, async () => {
+      const h = makeHarness(
+        { mode: "auto", autoInHeadless: true, autoOnBlock: "prompt" },
+        { analyzeResult: { risk: "low", recommend: "deny", summary: "model veto" } },
+      );
+      const r = await run(BashToolGate, h, { command: "git push -f origin feature" });
+      assert.equal(r.isError, true);
+      assert.equal(h.calls.confirmBodies.length, 0);
+      assert.equal(h.calls.selectBodies.length, 0);
+      assert.equal(h.calls.delegate, 0);
+      assert.deepEqual(r.details, {
+        blocked: true,
+        code: "NEEDS_APPROVAL",
+        reason: "auto",
+        behaviors: ["git force / mirror push"],
+      });
+      assert.match(r.content[0].text, /model veto/);
+      assert.match(r.content[0].text, /external terminal/i);
+      assert.match(r.content[0].text, /orchestration ask/i);
+      assert.match(r.content[0].text, /five-part approval card/i);
+    });
+  }
+});
+
+test("bash: a worker with a UI blocks confirmation-required operations before analysis", async () => {
+  await withEnvironment({ OMP_SESSION_ROLE: "worker" }, async () => {
+    const h = makeHarness({ mode: "auto", autoOnBlock: "prompt" });
+    const r = await run(BashToolGate, h, { command: 'cd "$WORKING_DIR" && echo safe' });
+    assert.equal(r.isError, true);
+    assert.equal(codeOf(r), "NEEDS_APPROVAL");
+    assert.equal(reasonOf(r), "no-ui");
+    assert.equal(h.calls.analyze, 0);
+    assert.equal(h.calls.confirmBodies.length, 0);
+    assert.equal(h.calls.selectBodies.length, 0);
+    assert.match(r.content[0].text, /external terminal/i);
+  });
+});
+
+test("bash: no-verdict deny tier stays structured and dialog-free without a UI", async () => {
+  const h = makeHarness(
+    { mode: "auto", autoInHeadless: true, autoOnBlock: "prompt" },
+    { hasUI: false, analyzeResult: null },
+  );
+  const r = await run(BashToolGate, h, { command: "git push --force origin main" });
+  assert.equal(r.isError, true);
+  assert.equal(codeOf(r), "NEEDS_APPROVAL");
+  assert.equal(reasonOf(r), "deny-tier");
+  assert.equal(h.calls.confirmBodies.length, 0);
+  assert.equal(h.calls.selectBodies.length, 0);
+  assert.match(r.content[0].text, /external terminal/i);
+});
+
+test("bash: Allow once is the default first choice and writes no memory", async () => {
+  const h = makeHarness();
+  h.selectResult = 0;
+  const r = await run(BashToolGate, h, { command: "git push -f origin feature" });
+  assert.equal(r.content[0].text, "native-run");
+  assert.deepEqual(h.selectChoices?.[0], [
+    "Allow once",
+    "Allow for this session",
+    "Always allow",
+    "Deny",
+  ]);
+  assert.equal(h.calls.session.length, 0);
+  assert.equal(h.calls.permanent.length, 0);
+});
+
+test("bash: select and confirm exceptions fail closed", async () => {
+  const selected = makeHarness({}, { selectThrows: true });
+  const selectedResult = await run(BashToolGate, selected, { command: "git push -f" });
+  assert.equal(selectedResult.isError, true);
+  assert.equal(selected.calls.delegate, 0);
+  assert.equal(selected.calls.session.length, 0);
+
+  const confirmed = makeHarness({ rememberDecisions: false }, { confirmThrows: true });
+  const confirmedResult = await run(BashToolGate, confirmed, { command: "git push -f" });
+  assert.equal(confirmedResult.isError, true);
+  assert.equal(confirmed.calls.delegate, 0);
+});
+
+test("bash: inline and privileged execution only offer Allow once", async () => {
+  for (const command of ["python3 -c 'print(1)'", "sudo -n true", "ssh host true"]) {
+    const h = makeHarness();
+    h.selectResult = "Allow once";
+    const r = await run(BashToolGate, h, { command });
+    assert.equal(r.content[0].text, "native-run", command);
+    assert.deepEqual(h.selectChoices?.[0], ["Allow once", "Deny"], command);
+    assert.equal(h.calls.allowChecks, 0, command);
+    assert.equal(h.calls.session.length, 0, command);
+    assert.equal(h.calls.permanent.length, 0, command);
+  }
+});
+
+test("bash: autoOnBlock=prompt turns a model block into an uncached Allow once dialog", async () => {
+  const h = makeHarness(
+    { mode: "auto", autoOnBlock: "prompt" },
+    { analyzeResult: { risk: "low", recommend: "deny", summary: "routine command vetoed" } },
+  );
+  h.selectResult = "Allow once";
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const r = await run(BashToolGate, h, { command: "git push -f origin feature" });
+    assert.equal(r.content[0].text, "native-run");
+    assert.deepEqual(h.selectChoices?.[0], ["Allow once", "Deny"]);
+    assert.equal(h.calls.session.length, 0);
+    assert.equal(h.calls.permanent.length, 0);
+    assert.equal(h.calls.allowChecks, 0);
+    assert.equal(h.calls.selectBodies.length, attempt);
+  }
+});
+
+test("bash: autoOnBlock=prompt turns no-verdict deny tier into an uncached dialog", async () => {
+  const h = makeHarness(
+    { mode: "auto", autoOnBlock: "prompt" },
+    { analyzeResult: null },
+  );
+  h.selectResult = "Allow once";
+  const r = await run(BashToolGate, h, { command: "git push --force origin main" });
+
+  assert.equal(r.content[0].text, "native-run");
+  assert.deepEqual(h.selectChoices?.[0], ["Allow once", "Deny"]);
+  assert.equal(h.calls.session.length, 0);
+  assert.equal(h.calls.permanent.length, 0);
+});
+
 test("bash: deny tier blocks without a verdict even when a UI could ask", async () => {
   // Non-confirmation request (no unresolved cwd): deny tier + no model
   // verdict fail-closes without ever showing a dialog.
@@ -429,6 +640,83 @@ test("bash: deny tier blocks without a verdict even when a UI could ask", async 
   assert.equal(h.calls.confirmBodies.length, 0);
   assert.equal(h.selectChoices, null);
   assert.equal(h.calls.delegate, 0);
+});
+
+test("bash: self-write extraction covers truncate, directory copies, long in-place options, and unresolved targets", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-target-home-"));
+  await withEnvironment({ HOME: home }, async () => {
+    fs.mkdirSync(path.join(home, ".omp", "agent"), { recursive: true });
+    try {
+      for (const command of [
+        'truncate -s 0 "$HOME/.omp/agent/smart-approve.json"',
+        'cp /tmp/smart-approve.json "$HOME/.omp/agent"',
+        'cp -t "$HOME/.omp/agent" /tmp/smart-approve.json /tmp/benign',
+        'cp -t"$HOME/.omp/agent" /tmp/smart-approve.json /tmp/benign',
+        'mv -t"$HOME/.omp/agent" /tmp/smart-approve.json /tmp/benign',
+        'install -t"$HOME/.omp/agent" /tmp/smart-approve.json /tmp/benign',
+        'mv /tmp/smart-approve.json --target-directory="$HOME/.omp/agent"',
+        'install --target-directory "$HOME/.omp/agent" /tmp/smart-approve.json /tmp/benign',
+        'sed --in-place "s/x/y/" "$HOME/.omp/agent/smart-approve.json"',
+        'perl --in-place -pe "s/x/y/" "$HOME/.omp/agent/smart-approve.json"',
+      ]) {
+        const h = makeHarness();
+        const r = await run(BashToolGate, h, { command });
+        assert.equal(r.isError, true, command);
+        assert.match(r.content[0].text, /^Blocked:/, command);
+        assert.equal(h.calls.analyze, 0, command);
+        assert.equal(h.calls.delegate, 0, command);
+      }
+
+      for (const command of ['truncate -s 0 "$TARGET"', 'cp /tmp/foo -t "$TARGET"']) {
+        const unresolved = makeHarness({}, { hasUI: false });
+        const unresolvedResult = await run(BashToolGate, unresolved, { command });
+        assert.equal(codeOf(unresolvedResult), "NEEDS_APPROVAL", command);
+        assert.equal(unresolved.calls.delegate, 0, command);
+      }
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+test("bash: approval state and Orca writes hard-block through direct paths and symlinks", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-self-home-"));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-self-cwd-"));
+  await withEnvironment({ HOME: home }, async () => {
+    fs.mkdirSync(path.join(home, ".omp", "agent"), { recursive: true });
+    const config = path.join(home, ".omp", "agent", "smart-approve.json");
+    fs.writeFileSync(config, "{}");
+    fs.symlinkSync(config, path.join(cwd, "config-alias"));
+    const commands = [
+      'printf x > "$HOME/.omp/agent/smart-approve.json"',
+      'chmod 600 "$HOME/.omp/agent/smart-approve-allow.json"',
+      'printf x > "$HOME/.orca/foo"',
+      'printf x > "$HOME/tg-approval-deliver.py"',
+      'printf x > "$HOME/run-approval-ledger-1.json"',
+      'printf x > config-alias',
+    ];
+    try {
+      for (const command of commands) {
+        const h = makeHarness({}, { isAllowed: true });
+        h.ctx.cwd = cwd;
+        const r = await run(BashToolGate, h, { command });
+        assert.equal(r.isError, true, command);
+        assert.match(r.content[0].text, /^Blocked:/, command);
+        assert.equal(h.calls.analyze, 0, command);
+        assert.equal(h.calls.delegate, 0, command);
+      }
+
+      const reader = makeHarness();
+      const readResult = await run(BashToolGate, reader, {
+        command: 'cat "$HOME/.omp/agent/smart-approve.json"',
+      });
+      assert.equal(readResult.content[0].text, "native-run");
+      assert.equal(reader.calls.analyze, 0);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });
 
 test("bash: hard-block wins over everything", async () => {
@@ -453,7 +741,7 @@ test("bash: headless interactive blocks dangerous commands", async () => {
   const h = makeHarness({}, { hasUI: false });
   const r = await run(BashToolGate, h, { command: "git push -f" });
   assert.equal(r.isError, true);
-  assert.deepEqual(r.details, { blocked: true, reason: "no-ui" });
+  assertNeedsApproval(r, "no-ui");
   assert.equal(h.calls.delegate, 0);
 });
 
@@ -530,7 +818,7 @@ test("bash: auto mode + no UI + autoInHeadless=false blocks before analysis", as
   const h = makeHarness({ mode: "auto" }, { hasUI: false });
   const r = await run(BashToolGate, h, { command: "git push -f origin feature" });
   assert.equal(r.isError, true);
-  assert.deepEqual(r.details, { blocked: true, reason: "no-ui" });
+  assertNeedsApproval(r, "no-ui");
   assert.equal(h.calls.analyze, 0);
   assert.equal(h.calls.delegate, 0);
 });
@@ -548,7 +836,7 @@ test("bash: auto mode + no UI + autoInHeadless=true uses a valid verdict", async
   );
   const blockedResult = await run(BashToolGate, blocked, { command: "git push -f origin feature" });
   assert.equal(blockedResult.isError, true);
-  assert.deepEqual(blockedResult.details, { blocked: true, reason: "auto" });
+  assertNeedsApproval(blockedResult, "auto");
   assert.equal(blocked.calls.analyze, 1);
 });
 
@@ -559,7 +847,7 @@ test("bash: auto mode + no UI + no verdict blocks even with autoInHeadless", asy
   );
   const r = await run(BashToolGate, h, { command: "git push -f origin feature" });
   assert.equal(r.isError, true);
-  assert.deepEqual(r.details, { blocked: true, reason: "no-verdict" });
+  assertNeedsApproval(r, "no-verdict");
   assert.match(r.content[0].text, /no usable model verdict/i);
   assert.equal(h.calls.analyze, 1);
   assert.equal(h.calls.delegate, 0);
@@ -681,6 +969,56 @@ test("bash: abort while the dialog is open neither executes nor remembers", asyn
   }
 });
 
+test("bash: abort resolves a pending select immediately and denies memory", async () => {
+  const h = makeHarness();
+  const controller = new AbortController();
+  const called = Promise.withResolvers<void>();
+  const pendingChoice = Promise.withResolvers<string | number | undefined>();
+  let seenSignal: AbortSignal | undefined;
+  h.ctx.ui.select = async (_title, _choices, options?: { signal?: AbortSignal }) => {
+    seenSignal = options?.signal;
+    called.resolve();
+    return pendingChoice.promise;
+  };
+
+  const pending = run(BashToolGate, h, { command: "git push -f" }, controller.signal);
+  await called.promise;
+  controller.abort();
+  const r = await pending;
+  pendingChoice.resolve("Always allow");
+
+  assert.equal(seenSignal, controller.signal);
+  assert.equal(r.content[0].text, "(aborted)");
+  assert.equal(h.calls.delegate, 0);
+  assert.equal(h.calls.session.length, 0);
+  assert.equal(h.calls.permanent.length, 0);
+});
+
+test("bash: abort resolves a pending confirm immediately and denies execution", async () => {
+  const h = makeHarness({ rememberDecisions: false });
+  const controller = new AbortController();
+  const called = Promise.withResolvers<void>();
+  const pendingConfirmation = Promise.withResolvers<boolean>();
+  let seenSignal: AbortSignal | undefined;
+  h.ctx.ui.confirm = async (_title, _body, options?: { signal?: AbortSignal }) => {
+    seenSignal = options?.signal;
+    called.resolve();
+    return pendingConfirmation.promise;
+  };
+
+  const pending = run(BashToolGate, h, { command: "git push -f" }, controller.signal);
+  await called.promise;
+  controller.abort();
+  const r = await pending;
+  pendingConfirmation.resolve(true);
+
+  assert.equal(seenSignal, controller.signal);
+  assert.equal(r.content[0].text, "(aborted)");
+  assert.equal(h.calls.delegate, 0);
+  assert.equal(h.calls.session.length, 0);
+  assert.equal(h.calls.permanent.length, 0);
+});
+
 // ── EvalToolGate ─────────────────────────────────────────────────────
 
 test("eval: safe code delegates directly", async () => {
@@ -719,6 +1057,7 @@ await tool.write({ path: "proc://" + TG_GROUP + "/kill", content: "extra" });
 `;
   // Dynamic write target: human review with model evidence, then delegate.
   const allowed = makeHarness();
+  allowed.selectResult = "Allow once";
   const allowedResult = await run(EvalToolGate, allowed, { language: "js", code });
   assert.equal(allowedResult.content[0].text, "native-run");
   assert.equal(allowed.calls.analyze, 1);
@@ -740,7 +1079,7 @@ await tool.write({ path: "proc://" + TG_GROUP + "/kill", content: "extra" });
 test("eval: object write to a protected path requires human review", async () => {
   const code = 'await tool.write({ path: ".env" })';
   const allowed = makeHarness();
-  allowed.selectResult = allowed.deps.t.sessionAllow;
+  allowed.selectResult = allowed.deps.t.allowOnce;
   const allowedResult = await run(EvalToolGate, allowed, { language: "js", code });
   assert.equal(allowedResult.content[0].text, "native-run");
   assert.equal(allowed.calls.analyze, 1);
@@ -852,6 +1191,7 @@ test("eval: MCP namespace calls use the live host tool inventory", async () => {
 test("eval: dynamic host-tool dispatch requires human review", async () => {
   const code = "await tool[name]({})";
   const allowed = makeHarness();
+  allowed.selectResult = "Allow once";
   const allowedResult = await run(EvalToolGate, allowed, { language: "js", code });
   assert.equal(allowedResult.content[0].text, "native-run");
   assert.equal(allowed.calls.analyze, 1);
@@ -872,13 +1212,14 @@ test("eval: dynamic host-tool dispatch ignores remembered decisions and offers n
   // `name` is retained across cells, so the same source text can dispatch a
   // different host tool.  A remembered approval must not cover that.
   const h = makeHarness({}, { isAllowed: true });
+  h.selectResult = "Allow once";
   const r = await run(EvalToolGate, h, { language: "js", code: "await tool[name]({})" });
   assert.equal(r.content[0].text, "native-run");
   assert.equal(h.calls.analyze, 1);
   assert.equal(h.calls.delegate, 1);
-  // Not keyed for memory: a plain confirm, never a remember select.
-  assert.equal(h.selectChoices, null);
-  assert.equal(h.calls.confirmBodies.length, 1);
+  // Not keyed for memory: only one-time choices, never a remembered grant.
+  assert.deepEqual(h.selectChoices?.[0], ["Allow once", "Deny"]);
+  assert.equal(h.calls.confirmBodies.length, 0);
   assert.equal(h.calls.session.length, 0);
   assert.equal(h.calls.permanent.length, 0);
 });
@@ -924,7 +1265,7 @@ test("eval: template-interpolated content cannot hide a protected write", async 
   assert.match(auto.calls.notify[0], /Auto-allowed/);
 
   const interactive = makeHarness();
-  interactive.selectResult = "Allow for this session";
+  interactive.selectResult = "Allow once";
   const reviewed = await run(EvalToolGate, interactive, { language: "js", code });
   assert.equal(reviewed.content[0].text, "native-run");
   assert.equal(interactive.calls.analyze, 1);
@@ -948,7 +1289,7 @@ test("eval: template-interpolated content cannot hide a protected write", async 
 test("eval: object tool.write file targets still apply protected-path checks", async () => {
   const code = 'await tool.write({ "path": ".env", "content": "secret" })';
   const h = makeHarness();
-  h.selectResult = h.deps.t.sessionAllow;
+  h.selectResult = h.deps.t.allowOnce;
   const r = await run(EvalToolGate, h, { language: "js", code });
   assert.equal(r.content[0].text, "native-run");
   assert.equal(h.calls.analyze, 1);
@@ -984,7 +1325,7 @@ test("eval: direct protected write helper follows the auto-mode model verdict", 
     { mode: "auto" },
     { analyzeResult: { risk: "high", recommend: "deny" } },
   );
-  blocked.selectResult = blocked.deps.t.sessionAllow;
+  blocked.selectResult = blocked.deps.t.allowOnce;
   const reviewed = await run(EvalToolGate, blocked, { language: "js", code });
   assert.equal(reviewed.content[0].text, "native-run");
   assert.equal(blocked.calls.delegate, 1);
@@ -1002,7 +1343,7 @@ test("eval: direct protected write helper follows the auto-mode model verdict", 
 
   // No usable verdict: the user is asked, as before.
   const noVerdict = makeHarness({ mode: "auto" }, { analyzeResult: null });
-  noVerdict.selectResult = noVerdict.deps.t.sessionAllow;
+  noVerdict.selectResult = noVerdict.deps.t.allowOnce;
   const noVerdictResult = await run(EvalToolGate, noVerdict, { language: "js", code });
   assert.equal(noVerdictResult.content[0].text, "native-run");
   assert.equal(noVerdict.selectChoices?.length, 1);
@@ -1045,6 +1386,7 @@ test("eval: repeated model allows on a protected write never touch the allow-lis
 test("eval computed file-write targets require human review", async () => {
   const code = "await Bun.write(target, content)";
   const h = makeHarness();
+  h.selectResult = "Allow once";
   const r = await run(EvalToolGate, h, { language: "js", code });
   assert.equal(r.content[0].text, "native-run");
   assert.equal(h.calls.analyze, 1);
@@ -1079,6 +1421,7 @@ test("eval: computed write targets follow the auto-mode verdict matrix", async (
     { mode: "auto" },
     { analyzeResult: { risk: "high", recommend: "deny" } },
   );
+  blocked.selectResult = "Allow once";
   const reviewed = await run(EvalToolGate, blocked, { language: "js", code });
   assert.equal(reviewed.content[0].text, "native-run");
   assert.equal(blocked.calls.delegate, 1);
@@ -1089,6 +1432,7 @@ test("eval: computed write targets follow the auto-mode verdict matrix", async (
 
   // No usable verdict: plan A — falls back to the user instead of blocking.
   const noVerdict = makeHarness({ mode: "auto" }, { analyzeResult: null });
+  noVerdict.selectResult = "Allow once";
   const noVerdictResult = await run(EvalToolGate, noVerdict, { language: "js", code });
   assert.equal(noVerdictResult.content[0].text, "native-run");
   assert.equal(noVerdict.calls.delegate, 1);
@@ -1102,6 +1446,7 @@ test("eval: dynamic write targets ignore remembered decisions and offer no memor
   // `target` is retained across cells, so the same source text can write to a
   // different path.  A remembered approval of the code shape must not cover it.
   const h = makeHarness({}, { isAllowed: true });
+  h.selectResult = "Allow once";
   const r = await run(EvalToolGate, h, {
     language: "js",
     code: "await Bun.write(target, content)",
@@ -1109,8 +1454,8 @@ test("eval: dynamic write targets ignore remembered decisions and offer no memor
   assert.equal(r.content[0].text, "native-run");
   assert.equal(h.calls.analyze, 1);
   assert.equal(h.calls.delegate, 1);
-  assert.equal(h.selectChoices, null);
-  assert.equal(h.calls.confirmBodies.length, 1);
+  assert.deepEqual(h.selectChoices?.[0], ["Allow once", "Deny"]);
+  assert.equal(h.calls.confirmBodies.length, 0);
   assert.equal(h.calls.session.length, 0);
   assert.equal(h.calls.permanent.length, 0);
 });
@@ -1118,9 +1463,9 @@ test("eval: dynamic write targets ignore remembered decisions and offer no memor
 test("eval: abort while the confirm dialog is open neither executes nor remembers", async () => {
   const h = makeHarness({}, { isAllowed: true });
   const controller = new AbortController();
-  h.ctx.ui.confirm = async () => {
+  h.ctx.ui.select = async () => {
     controller.abort();
-    return true;
+    return "Allow once";
   };
   const r = await run(
     EvalToolGate,
@@ -1134,6 +1479,31 @@ test("eval: abort while the confirm dialog is open neither executes nor remember
   assert.equal(h.calls.delegate, 0);
   assert.equal(h.calls.session.length, 0);
   assert.equal(h.calls.permanent.length, 0);
+});
+
+test("eval: approval state writes hard-block before model review", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-eval-self-"));
+  await withEnvironment({ HOME: home }, async () => {
+    try {
+      for (const target of [
+        path.join(home, ".omp", "agent", "smart-approve.json"),
+        path.join(home, ".orca", "foo"),
+        path.join(home, "tg-approval-lookup.py"),
+      ]) {
+        const h = makeHarness();
+        const r = await run(EvalToolGate, h, {
+          language: "js",
+          code: `await Bun.write(${JSON.stringify(target)}, "changed")`,
+        });
+        assert.equal(r.isError, true, target);
+        assert.match(r.content[0].text, /^Blocked:/, target);
+        assert.equal(h.calls.analyze, 0, target);
+        assert.equal(h.calls.delegate, 0, target);
+      }
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
 });
 
 test("eval hard-blocks sensitive system-file writes without subprocess intent", async () => {
@@ -1192,12 +1562,13 @@ test("eval hard-blocks relative writes after changing into a sensitive directory
 test("eval: relative writes after a dynamic directory change go through the model", async () => {
   const code = "process.chdir(target); await write('output.txt', content)";
   const interactive = makeHarness();
+  interactive.selectResult = "Allow once";
   const allowed = await run(EvalToolGate, interactive, { language: "js", code });
   assert.equal(allowed.content[0].text, "native-run");
   assert.equal(interactive.calls.analyze, 1);
   assert.equal(interactive.calls.delegate, 1);
-  // Runtime-dependent cwd: no memory option is offered.
-  assert.equal(interactive.selectChoices, null);
+  // Runtime-dependent cwd: only one-time choices are offered.
+  assert.deepEqual(interactive.selectChoices?.[0], ["Allow once", "Deny"]);
   assert.equal(interactive.calls.session.length, 0);
 
   const noVerdict = makeHarness(
@@ -1213,7 +1584,7 @@ test("eval: relative writes after a dynamic directory change go through the mode
 test("eval gates Python shell magics and writefile targets", async () => {
   // ssh spawn is reviewable now: approved via the remember dialog.
   const shell = makeHarness();
-  shell.selectResult = shell.deps.t.sessionAllow;
+  shell.selectResult = shell.deps.t.allowOnce;
   const allowedShell = await run(EvalToolGate, shell, {
     language: "py",
     code: "!ssh host",
@@ -1231,7 +1602,7 @@ test("eval gates Python shell magics and writefile targets", async () => {
   assert.equal(deniedShell.calls.delegate, 0);
 
   const protectedWrite = makeHarness();
-  protectedWrite.selectResult = protectedWrite.deps.t.sessionAllow;
+  protectedWrite.selectResult = protectedWrite.deps.t.allowOnce;
   const allowedWrite = await run(EvalToolGate, protectedWrite, {
     language: "py",
     code: "%%writefile .env\nsecret",
@@ -1274,6 +1645,7 @@ test("eval gates Python shell magics and writefile targets", async () => {
 
 test("eval external Python source and unresolved proc cwd require human review", async () => {
   const externalSource = makeHarness();
+  externalSource.selectResult = "Allow once";
   const allowedSource = await run(EvalToolGate, externalSource, {
     language: "py",
     code: "%run script.py",
@@ -1336,7 +1708,7 @@ test("eval: subprocess + dangerous payload hard-blocks", async () => {
 
 test("eval: subprocess code asks via two-choice dialog", async () => {
   const h = makeHarness();
-  h.selectResult = "Allow for this session";
+  h.selectResult = "Allow once";
   const r = await run(EvalToolGate, h, {
     language: "py",
     code: "import subprocess\nsubprocess.run(['ls'])",
@@ -1439,7 +1811,7 @@ test("eval: system permission changes hard-block without model calls", async () 
 
 test("eval: privileged spawns carry the caution note to the model", async () => {
   const h = makeHarness();
-  h.selectResult = h.deps.t.sessionAllow;
+  h.selectResult = h.deps.t.allowOnce;
   const labelsSeen: string[][] = [];
   const original = h.deps.modelInvoker.analyze;
   h.deps.modelInvoker = {
@@ -1466,7 +1838,7 @@ test("gate: one migrated config drives UI dialog, headless model, headless confi
 
   // With UI: reviewable command still goes through the dialog, not auto.
   const ui = makeHarness(migrated, { hasUI: true });
-  ui.selectResult = ui.deps.t.sessionAllow;
+  ui.selectResult = ui.deps.t.allowOnce;
   const uiResult = await run(BashToolGate, ui, { command: "curl --version" });
   assert.equal(ui.calls.analyze, 1, "UI path analyzes then prompts");
   assert.ok(ui.selectChoices !== null, "UI path presents a dialog");
@@ -1529,7 +1901,7 @@ test("bash: unterminated heredoc requires confirmation and headless denies (Q2)"
   const headless = makeHarness({}, { hasUI: false });
   const blocked = await run(BashToolGate, headless, { command });
   assert.equal(blocked.isError, true);
-  assert.deepEqual(blocked.details, { blocked: true, reason: "no-ui" });
+  assertNeedsApproval(blocked, "no-ui");
   assert.equal(headless.calls.delegate, 0);
 
   // Auto + UI + allow verdict: the model resolves it without a dialog.
@@ -1544,7 +1916,7 @@ test("bash: unterminated heredoc requires confirmation and headless denies (Q2)"
   // Auto + UI + no usable verdict (requiresConfirmation without denyTier):
   // plan A — the human is asked, nothing is silently blocked or run.
   const autoNoVerdict = makeHarness({ mode: "auto" }, { analyzeResult: null });
-  autoNoVerdict.selectResult = "Allow for this session";
+  autoNoVerdict.selectResult = "Allow once";
   const noVerdictResult = await run(BashToolGate, autoNoVerdict, { command });
   assert.equal(noVerdictResult.content[0].text, "native-run");
   assert.equal(autoNoVerdict.calls.analyze, 1);
@@ -1566,7 +1938,7 @@ test("bash: unterminated heredoc requires confirmation and headless denies (Q2)"
   );
   const autoBlocked = await run(BashToolGate, autoHeadless, { command });
   assert.equal(autoBlocked.isError, true);
-  assert.deepEqual(autoBlocked.details, { blocked: true, reason: "no-ui" });
+  assertNeedsApproval(autoBlocked, "no-ui");
   assert.equal(autoHeadless.calls.analyze, 0);
   assert.equal(autoHeadless.calls.delegate, 0);
 

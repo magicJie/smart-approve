@@ -3,7 +3,7 @@ import { test } from "node:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AllowList } from "./allowlist.ts";
+import { AllowList, resolveApprovalProfile } from "./allowlist.ts";
 import type { AllowEntry } from "./types.ts";
 
 function makeList(entries: AllowEntry[]): { list: AllowList; dir: string } {
@@ -97,6 +97,127 @@ test("domain entries require every path argument inside the domain", () => {
   }
 });
 
+test("profile derivation honors explicit empty values and standard agent directories", () => {
+  assert.equal(resolveApprovalProfile({ OMP_PROFILE: "", PI_PROFILE: "pi-other" }), "default");
+  assert.equal(resolveApprovalProfile({ PI_PROFILE: "" }), "default");
+  assert.equal(resolveApprovalProfile({ PI_PROFILE: "pi-named" }), "pi-named");
+  assert.equal(resolveApprovalProfile({ ORCA_OMP_SOURCE_AGENT_DIR: "/home/u/.omp/agent" }), "default");
+  assert.equal(resolveApprovalProfile({ ORCA_OMP_SOURCE_AGENT_DIR: "/home/u/.pi/agent" }), "default");
+  assert.equal(resolveApprovalProfile({ HOME: "/home/u", ORCA_OMP_SOURCE_AGENT_DIR: "/home/u/.omp/profiles/dev/agent" }), "dev");
+  assert.equal(resolveApprovalProfile({ HOME: "/home/u", ORCA_OMP_SOURCE_AGENT_DIR: "/home/u/.pi/profiles/review/agent" }), "review");
+  assert.equal(
+    resolveApprovalProfile({ HOME: "/home/u", ORCA_OMP_SOURCE_AGENT_DIR: "/other/.omp/profiles/dev/agent" }),
+    `dir:${path.resolve("/other/.omp/profiles/dev/agent")}`,
+  );
+  assert.equal(resolveApprovalProfile({ ORCA_OMP_SOURCE_AGENT_DIR: "/a/agent" }), `dir:${path.resolve("/a/agent")}`);
+  assert.equal(resolveApprovalProfile({ ORCA_OMP_SOURCE_AGENT_DIR: "/a/nested/../agent" }), `dir:${path.resolve("/a/agent")}`);
+  assert.notEqual(
+    resolveApprovalProfile({ ORCA_OMP_SOURCE_AGENT_DIR: "/a/agent" }),
+    resolveApprovalProfile({ ORCA_OMP_SOURCE_AGENT_DIR: "/b/agent" }),
+  );
+});
+
+test("two open AllowList instances merge sequential permanent writes atomically", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-allow-merge-"));
+  const file = path.join(dir, "allow.json");
+  try {
+    const first = new AllowList(file);
+    const second = new AllowList(file);
+    first.rememberPermanent("bash", "git push -f origin first", CWD);
+    second.rememberPermanent("bash", "git push -f origin second", CWD);
+
+    const saved: unknown = JSON.parse(fs.readFileSync(file, "utf-8"));
+    assert.ok(saved && typeof saved === "object" && "permanent" in saved);
+    assert.ok(Array.isArray(saved.permanent));
+    const keys = saved.permanent.map((entry: unknown) => {
+      assert.ok(entry && typeof entry === "object" && "key" in entry);
+      return entry.key;
+    });
+    assert.deepEqual(keys.sort(), [
+      "git push -f origin first",
+      "git push -f origin second",
+    ]);
+    assert.deepEqual(fs.readdirSync(dir), ["allow.json"]);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test("independent processes serialize permanent writes and preserve 0600", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-process-save-"));
+  const file = path.join(dir, "allow.json");
+  const lock = `${file}.lock`;
+  fs.writeFileSync(file, JSON.stringify({ permanent: [] }), { mode: 0o600 });
+  fs.writeFileSync(lock, "");
+  const previousUmask = process.umask(0o022);
+  const modulePath = path.join(process.cwd(), "src", "allowlist.ts");
+  const source = `
+    import { AllowList } from ${JSON.stringify(modulePath)};
+    const list = new AllowList(process.env.ALLOW_FILE);
+    console.log("ready");
+    list.rememberPermanent("bash", process.env.ENTRY_KEY, process.env.TEST_CWD);
+  `;
+  const spawnWriter = (entryKey: string) => Bun.spawn([process.execPath, "-e", source], {
+    env: { ALLOW_FILE: file, ENTRY_KEY: entryKey, TEST_CWD: CWD },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const children = [spawnWriter("git push -f origin first"), spawnWriter("git push -f origin second")];
+  try {
+    const readers = children.map((child) => child.stdout.getReader());
+    const ready = await Promise.all(readers.map((reader) => reader.read()));
+    assert.ok(ready.every((chunk) => !chunk.done));
+    fs.unlinkSync(lock);
+
+    const exitCodes = await Promise.all(children.map((child) => child.exited));
+    assert.deepEqual(exitCodes, [0, 0]);
+    const saved: unknown = JSON.parse(fs.readFileSync(file, "utf-8"));
+    assert.ok(saved && typeof saved === "object" && "permanent" in saved);
+    assert.ok(Array.isArray(saved.permanent));
+    const keys = saved.permanent.map((entry: unknown) => {
+      assert.ok(entry && typeof entry === "object" && "key" in entry);
+      return entry.key;
+    });
+    assert.deepEqual(keys.sort(), [
+      "git push -f origin first",
+      "git push -f origin second",
+    ]);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    assert.equal(fs.existsSync(lock), false);
+  } finally {
+    try {
+      fs.unlinkSync(lock);
+    } catch {
+      // The parent or a child already released it.
+    }
+    for (const child of children) {
+      if (child.exitCode === null) child.kill();
+    }
+    await Promise.allSettled(children.map((child) => child.exited));
+    process.umask(previousUmask);
+    cleanup(dir);
+  }
+});
+
+test("stale locks are reclaimed and new allow files default to 0600", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-stale-lock-"));
+  const file = path.join(dir, "allow.json");
+  const lock = `${file}.lock`;
+  try {
+    fs.writeFileSync(lock, "stale");
+    const stale = new Date(Date.now() - 20_000);
+    fs.utimesSync(lock, stale, stale);
+    const list = new AllowList(file);
+    list.rememberPermanent("bash", "git push -f origin feature", CWD);
+
+    assert.equal(fs.existsSync(lock), false);
+    assert.equal(list.isAllowed("bash", "git push -f origin feature", CWD), true);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  } finally {
+    cleanup(dir);
+  }
+});
+
 test("session tier is cwd-scoped and unaffected by pattern/domain", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-allow-"));
   const file = path.join(dir, "allow.json");
@@ -105,6 +226,31 @@ test("session tier is cwd-scoped and unaffected by pattern/domain", () => {
     list.rememberSession("bash", "chmod 600 ~/.draft", CWD);
     assert.equal(list.isAllowed("bash", "chmod 600 ~/.draft", CWD), true);
     assert.equal(list.isAllowed("bash", "chmod 600 ~/.draft", "/other"), false);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test("session and permanent grants are isolated by approval profile", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-allow-"));
+  const file = path.join(dir, "allow.json");
+  let profile = "profile-a";
+  try {
+    const list = new AllowList(file, undefined, () => profile);
+    list.rememberSession("bash", "chmod 600 ~/.draft", CWD);
+    list.rememberPermanent("bash", "chmod 600 ~/.draft", CWD);
+
+    profile = "profile-b";
+    assert.equal(list.isAllowed("bash", "chmod 600 ~/.draft", CWD), false);
+
+    profile = "profile-a";
+    assert.equal(list.isAllowed("bash", "chmod 600 ~/.draft", CWD), true);
+    const saved: unknown = JSON.parse(fs.readFileSync(file, "utf-8"));
+    assert.ok(saved && typeof saved === "object" && "permanent" in saved);
+    assert.ok(Array.isArray(saved.permanent));
+    const entry: unknown = saved.permanent[0];
+    assert.ok(entry && typeof entry === "object" && "profile" in entry);
+    assert.equal(entry.profile, "profile-a");
   } finally {
     cleanup(dir);
   }
@@ -265,7 +411,8 @@ test("rememberPermanent writes exact tool/key/cwd/timestamp entries", () => {
     const stored = JSON.parse(fs.readFileSync(file, "utf-8"));
     assert.equal(stored.permanent.length, 1);
     const entry = stored.permanent[0];
-    assert.deepEqual(Object.keys(entry).sort(), ["cwd", "key", "timestamp", "tool"]);
+    assert.deepEqual(Object.keys(entry).sort(), ["cwd", "key", "profile", "timestamp", "tool"]);
+    assert.equal(entry.profile, "default");
     assert.equal(entry.tool, "bash");
     assert.equal(entry.key, "chmod 600 ~/.draft");
     assert.equal(entry.cwd, CWD);

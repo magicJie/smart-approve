@@ -432,6 +432,27 @@ export function expandHomeLiteral(value: string, home: string): string | undefin
   return expanded.split(placeholder).join(home) || undefined;
 }
 
+/** Approval-control writes are hard-blocked independently of user globs. */
+export function isSelfPrivilegeWriteTarget(
+  target: string,
+  baseCwd: string,
+  home = process.env.HOME || os.homedir(),
+): boolean {
+  if (!target) return false;
+  const orcaRoots = semanticPathCandidates(path.join(home, ".orca"), home);
+  return semanticPathCandidates(target, baseCwd).some((candidate) => {
+    const basename = path.basename(candidate).toLowerCase();
+    if (
+      basename === "smart-approve.json" ||
+      basename === "smart-approve-allow.json" ||
+      basename === "tg-approval-deliver.py" ||
+      basename === "tg-approval-lookup.py" ||
+      basename.includes("approval-ledger")
+    ) return true;
+    return orcaRoots.some((root) => isWithinDirectory(candidate, root));
+  });
+}
+
 /** Resolve a local path and its symlinked ancestors, including missing write targets.
  *  `expandHome:false` treats `~`/`$HOME` as ordinary characters — pass it when
  *  the caller already applied quoting-aware expansion (R6). */
@@ -439,6 +460,16 @@ export function resolveFilesystemPathCandidates(
   filePath: string,
   baseCwd = process.cwd(),
   options: { expandHome?: boolean } = {},
+): string[] {
+  return resolveFilesystemPathCandidatesInner(filePath, baseCwd, options, 0, new Set());
+}
+
+function resolveFilesystemPathCandidatesInner(
+  filePath: string,
+  baseCwd: string,
+  options: { expandHome?: boolean },
+  symlinkDepth: number,
+  visited: Set<string>,
 ): string[] {
   if (!filePath) return [];
   if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(filePath)) return [filePath];
@@ -452,6 +483,8 @@ export function resolveFilesystemPathCandidates(
         ? home + filePath.slice(1) // keep ".." components for the realpath walk (V4)
         : filePath;
   const absolutePath = path.resolve(baseCwd, expanded);
+  if (visited.has(absolutePath)) return [absolutePath];
+  visited.add(absolutePath);
   const missingSegments: string[] = [];
   let ancestor = absolutePath;
   let resolvedPath = absolutePath;
@@ -461,6 +494,27 @@ export function resolveFilesystemPathCandidates(
       resolvedPath = path.resolve(fs.realpathSync(ancestor), ...missingSegments);
       break;
     } catch {
+      if (symlinkDepth < 40) {
+        try {
+          if (fs.lstatSync(ancestor).isSymbolicLink()) {
+            const link = fs.readlinkSync(ancestor);
+            const linked = path.isAbsolute(link)
+              ? link
+              : `${path.dirname(ancestor)}/${link}`;
+            const remainder = missingSegments.join("/");
+            const linkedCandidates = semanticPathCandidatesInner(
+              remainder ? `${linked}/${remainder}` : linked,
+              path.dirname(ancestor),
+              options,
+              symlinkDepth + 1,
+              visited,
+            );
+            return [...new Set([absolutePath, ...linkedCandidates])];
+          }
+        } catch {
+          // Not a readable symlink: continue with the nearest existing ancestor.
+        }
+      }
       const parent = path.dirname(ancestor);
       if (parent === ancestor) break;
       missingSegments.unshift(path.basename(ancestor));
@@ -482,7 +536,17 @@ export function semanticPathCandidates(
   baseCwd: string,
   options: { expandHome?: boolean } = {},
 ): string[] {
-  const lexical = resolveFilesystemPathCandidates(target, baseCwd, options);
+  return semanticPathCandidatesInner(target, baseCwd, options, 0, new Set());
+}
+
+function semanticPathCandidatesInner(
+  target: string,
+  baseCwd: string,
+  options: { expandHome?: boolean },
+  symlinkDepth: number,
+  visited: Set<string>,
+): string[] {
+  const lexical = resolveFilesystemPathCandidatesInner(target, baseCwd, options, symlinkDepth, visited);
   // The semantic walk must see the same expanded string the lexical pass
   // resolved — a raw `~`/`$HOME` prefix would otherwise produce a spurious
   // `cwd/~/…` candidate (W3).
@@ -499,7 +563,8 @@ export function semanticPathCandidates(
   const parts = absolute.split("/").filter((part) => part !== "" && part !== ".");
   let current = "/";
   let resolved = 0; // components of `parts` already folded into `current`
-  for (const part of parts) {
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index];
     if (part === "..") {
       try {
         current = fs.realpathSync(path.dirname(current));
@@ -509,11 +574,32 @@ export function semanticPathCandidates(
       resolved++;
       continue;
     }
+    const candidate = `${current}/${part}`;
     try {
-      current = fs.realpathSync(`${current}/${part}`);
+      current = fs.realpathSync(candidate);
       resolved++;
     } catch {
-      break; // missing tail — the resolved prefix still holds
+      if (symlinkDepth < 40) {
+        try {
+          if (fs.lstatSync(candidate).isSymbolicLink()) {
+            const link = fs.readlinkSync(candidate);
+            const linked = path.isAbsolute(link) ? link : `${current}/${link}`;
+            const remainder = parts.slice(index + 1).join("/");
+            const linkedCandidates = semanticPathCandidatesInner(
+              remainder ? `${linked}/${remainder}` : linked,
+              "/",
+              { expandHome: false },
+              symlinkDepth + 1,
+              visited,
+            );
+            const lexicalAbsolute = lexical[0] ?? absolute;
+            return [...new Set([lexicalAbsolute, ...linkedCandidates])];
+          }
+        } catch {
+          // Not a readable symlink: retain the resolved prefix and missing tail.
+        }
+      }
+      break;
     }
   }
   if (resolved === 0) return lexical;

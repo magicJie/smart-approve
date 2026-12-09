@@ -593,6 +593,11 @@ function readQuotedArgument(source: string, start: number): QuotedArgument | und
   return { value: source.slice(valueStart, index), end: index + 1 };
 }
 
+function isCompleteLiteralArgument(source: string, end: number): boolean {
+  const next = skipStaticWhitespace(source, end);
+  return source[next] === "," || source[next] === ")";
+}
+
 function findArgumentComma(source: string, start: number): number {
   let quote: string | undefined;
   let depth = 0;
@@ -1278,7 +1283,7 @@ function collectEvalWriteTargets(code: string, language?: string): EvalWriteTarg
           continue;
         }
       }
-      if (first) paths.add(first.value);
+      if (first && isCompleteLiteralArgument(source, first.end)) paths.add(first.value);
       else dynamic = true;
     }
   }
@@ -1288,8 +1293,9 @@ function collectEvalWriteTargets(code: string, language?: string): EvalWriteTarg
   while ((chdir = EVAL_CHDIR_CALL.exec(scanText)) !== null) {
     const open = chdir.index + chdir[0].lastIndexOf("(");
     const target = readQuotedArgument(source, open + 1);
-    if (target) cwdOperations.push({ offset: chdir.index, target: target.value });
-    else cwdDynamic = true;
+    if (target && isCompleteLiteralArgument(source, target.end)) {
+      cwdOperations.push({ offset: chdir.index, target: target.value });
+    } else cwdDynamic = true;
   }
 
   if (pythonScan) {

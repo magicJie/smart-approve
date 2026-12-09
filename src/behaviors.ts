@@ -17,6 +17,7 @@ import {
   expandHomeLiteral,
   evaluateShellWord,
   semanticPathCandidates,
+  isSelfPrivilegeWriteTarget,
   unquoteToken,
   type CommandInvocation,
 } from "./paths";
@@ -33,6 +34,10 @@ const BEHAVIORS: Record<string, { en: string; zh: string }> = {
   "fork-bomb": makeLabel("Fork bomb", "Fork bomb"),
   "remote-fetch-exec": makeLabel("Remote fetch-and-execute (curl|sh)", "远程拉取即执行 (curl|sh)"),
   "write-sensitive-file": makeLabel("Write to system-sensitive file", "写系统敏感文件"),
+  "self-privilege-write": makeLabel(
+    "Write to approval-control files or Orca state",
+    "写审批控制文件或 Orca 状态",
+  ),
   "write-block-device": makeLabel("Write to raw block device", "写裸块设备"),
   "chmod-sys-dir": makeLabel("Change system directory permissions", "改系统目录权限"),
   "shutdown-reboot": makeLabel("Shutdown / reboot", "关机/重启"),
@@ -1574,7 +1579,7 @@ function fileTargetsOfInvocation(
     "cp", "mv", "install", "ln", "link", "unlink", "readlink", "realpath",
     "basename", "dirname", "du", "df", "tree", "find", "locate", "which",
     "mktemp", "gzip", "gunzip", "zip", "unzip", "xz", "bzip2", "zstd",
-    "md5sum", "sha1sum", "sha256sum", "cksum", "patch", "diff3", "vim",
+    "md5sum", "sha1sum", "sha256sum", "cksum", "patch", "truncate", "diff3", "vim",
     "vi", "nano", "emacs", "code", "open", "xdg-open", "gpg", "git-add",
   ]);
   if (FILE_COMMANDS.has(name)) {
@@ -1587,6 +1592,125 @@ function fileTargetsOfInvocation(
   // Unknown command with operands: cannot prove domain membership.
   const operands = stagePathArgs(rawArgs);
   return { targets: [], complete: operands.length === 0 };
+}
+
+const ALL_OPERAND_WRITERS: Record<string, true> = {
+  touch: true, mkdir: true, rmdir: true, rm: true, mv: true, ln: true,
+  link: true, unlink: true, patch: true, chmod: true, chown: true, chgrp: true,
+  tee: true, truncate: true, vim: true, vi: true, nano: true, emacs: true,
+};
+
+interface SelfPrivilegeTargets {
+  targets: PathArg[];
+  unresolved: boolean;
+}
+
+function selfPrivilegeWriteTargets(
+  invocation: CommandInvocation,
+  cwd: string,
+  cwdKnown: boolean,
+): SelfPrivilegeTargets {
+  const { name, args, rawArgs } = invocation;
+  if (name === "dd") {
+    return {
+      targets: args.filter((arg) => /^of=/.test(arg))
+        .map((arg) => ({ value: arg.slice(3), literal: false })),
+      unresolved: false,
+    };
+  }
+  if (name === "cp" || name === "mv" || name === "install") {
+    const skip = new Set<string>([
+      ...(FILE_OPTION_VALUE[name] ?? []),
+      ...(NONFILE_OPTION_VALUE[name] ?? []),
+      "-t", "--target-directory",
+    ]);
+    const operands = stagePathArgs(rawArgs, skip);
+    let targetDirectory: PathArg | undefined;
+    for (let index = 0; index < rawArgs.length; index++) {
+      const arg = unquoteToken(rawArgs[index]);
+      if (arg === "-t" || arg === "--target-directory") {
+        if (rawArgs[index + 1] === undefined) return { targets: [], unresolved: true };
+        targetDirectory = pathArg(rawArgs[++index]);
+      } else if (arg.startsWith("-t") && !arg.startsWith("--") && arg.length > 2) {
+        targetDirectory = pathArg(rawArgs[index].slice(2));
+      } else if (arg.startsWith("--target-directory=")) {
+        const rawDirectory = rawArgs[index].slice(rawArgs[index].indexOf("=") + 1);
+        if (!rawDirectory) return { targets: [], unresolved: true };
+        targetDirectory = pathArg(rawDirectory);
+      }
+    }
+    if (targetDirectory) {
+      if (!targetDirectory.value || operands.length === 0) {
+        return { targets: [], unresolved: true };
+      }
+      const separator = /[\\/]$/.test(targetDirectory.value) ? "" : "/";
+      const destinations = operands.map((source) => ({
+        value: `${targetDirectory.value}${separator}${path.basename(source.value)}`,
+        literal: targetDirectory.literal,
+        dynamic: targetDirectory.dynamic || source.dynamic,
+      }));
+      return {
+        targets: [...(name === "mv" ? operands : []), ...destinations],
+        unresolved: false,
+      };
+    }
+    if (operands.length < 2) return { targets: [], unresolved: true };
+    const destination = operands[operands.length - 1];
+    const targets = name === "mv" ? [...operands] : [destination];
+    const expandedDestination = expandPathTarget(destination, process.env.HOME || os.homedir());
+    const directoryBySuffix = /[\\/]$/.test(destination.value);
+    const directoryByStat = expandedDestination !== undefined && cwdKnown &&
+      resolveFilesystemPathCandidates(expandedDestination, cwd, { expandHome: false })
+        .some((candidate) => {
+          try {
+            return fs.statSync(candidate).isDirectory();
+          } catch {
+            return false;
+          }
+        });
+    if (directoryBySuffix || directoryByStat) {
+      for (const source of operands.slice(0, -1)) {
+        const basename = path.basename(source.value);
+        if (basename) targets.push({
+          value: `${destination.value}${directoryBySuffix ? "" : "/"}${basename}`,
+          literal: destination.literal,
+          dynamic: destination.dynamic || source.dynamic,
+        });
+      }
+    }
+    return { targets, unresolved: false };
+  }
+  if (name === "ln" || name === "link") {
+    const skip = new Set<string>([
+      ...(FILE_OPTION_VALUE[name] ?? []),
+      ...(NONFILE_OPTION_VALUE[name] ?? []),
+    ]);
+    const operands = stagePathArgs(rawArgs, skip);
+    if (operands.length < 2) return { targets: [], unresolved: true };
+    return { targets: [operands[operands.length - 1]], unresolved: false };
+  }
+  if (
+    (name === "sed" || name === "perl") &&
+    args.some((arg) => /^-[^-]*i/.test(arg) || arg === "--in-place" || arg.startsWith("--in-place="))
+  ) {
+    return {
+      targets: stagePathArgs(rawArgs, new Set(["-e", "--expression", "-f", "--file"])),
+      unresolved: false,
+    };
+  }
+  if (ALL_OPERAND_WRITERS[name] !== true) return { targets: [], unresolved: false };
+  const result = fileTargetsOfInvocation(invocation);
+  return { targets: result.targets, unresolved: !result.complete || result.targets.length === 0 };
+}
+
+function isSelfPrivilegeWrite(
+  target: PathArg,
+  cwd: string,
+  cwdKnown: boolean,
+): boolean {
+  const expanded = expandPathTarget(target, process.env.HOME || os.homedir());
+  if (expanded === undefined || (!cwdKnown && !path.isAbsolute(expanded))) return false;
+  return isSelfPrivilegeWriteTarget(expanded, cwd);
 }
 
 /**
@@ -2019,6 +2143,7 @@ const autoAllowBehaviors = new Set<string>();
 const NON_ALLOWABLE_BEHAVIORS: Record<string, true> = {
   ...HARD_BLOCK_BEHAVIORS,
   ...DENY_TIER_BEHAVIORS,
+  "self-privilege-write": true,
   "shutdown-reboot": true,
 };
 
@@ -2046,6 +2171,7 @@ export function normalize(cmd: string): string {
  */
 export function analyzeCommand(cmd: string): DangerAnalysis {
   const behaviorSet = new Set<string>();
+  let selfPrivilegeUnresolved = false;
   const work = splitHeredocWork(String(cmd ?? ""));
   const pending: string[] = [];
   for (const item of work.items) {
@@ -2088,6 +2214,21 @@ export function analyzeCommand(cmd: string): DangerAnalysis {
       const invocation = commandAndArgs(segment);
       if (!invocation) continue;
       const { name, args } = invocation;
+
+      const selfTargets = selfPrivilegeWriteTargets(invocation, process.cwd(), false);
+      if (
+        selfTargets.unresolved ||
+        selfTargets.targets.some((target) =>
+          expandPathTarget(target, process.env.HOME || os.homedir()) === undefined
+        )
+      ) {
+        selfPrivilegeUnresolved = true;
+      }
+      if (selfTargets.targets.some((target) =>
+        isSelfPrivilegeWrite(target, process.cwd(), false)
+      )) {
+        behaviorSet.add("self-privilege-write");
+      }
 
       const inner = innerWrappedCommand(invocation);
       if (inner !== undefined) pending.push(inner);
@@ -2208,6 +2349,9 @@ export function analyzeCommand(cmd: string): DangerAnalysis {
       }
 
       for (const { raw: rawTarget } of redirectionTargets(segment).targets.filter((t) => t.write)) {
+        if (isSelfPrivilegeWrite(pathArg(rawTarget), process.cwd(), false)) {
+          behaviorSet.add("self-privilege-write");
+        }
         const target = evaluateShellWord(rawTarget); // same value as the domain check (Z2)
         const normalized = target.replace(/\\/g, "/");
         const sensitiveSystemWrite =
@@ -2225,13 +2369,15 @@ export function analyzeCommand(cmd: string): DangerAnalysis {
 
   const behaviors = [...behaviorSet].filter((behavior) => !autoAllowBehaviors.has(behavior));
   const labels = behaviors.map((behavior) => BEHAVIORS[behavior] || makeLabel(behavior, behavior));
-  const hardBlocked = behaviors.some((behavior) => behavior in HARD_BLOCK_BEHAVIORS);
+  const hardBlocked = behaviors.some((behavior) =>
+    behavior in HARD_BLOCK_BEHAVIORS || behavior === "self-privilege-write"
+  );
   const denyTier =
     !hardBlocked && behaviors.some((behavior) => behavior in DENY_TIER_BEHAVIORS);
 
   // Q2: an unterminated heredoc body has no provable boundary — surface the
   // uncertainty to the gate instead of returning a clean-looking verdict.
-  const requiresConfirmation = work.unterminated || undefined;
+  const requiresConfirmation = work.unterminated || selfPrivilegeUnresolved || undefined;
   return { behaviors, labels, hardBlocked, denyTier, requiresConfirmation };
 }
 
@@ -2269,6 +2415,7 @@ export function analyzeBashOperation(
   });
 
   const analysis = analyzeCommand(command);
+  let selfPrivilegeUnresolved = false;
 
   const behaviorSet = new Set(analysis.behaviors);
   let currentCwd = cwd;
@@ -2303,6 +2450,26 @@ export function analyzeBashOperation(
         const invocation = commandAndArgs(stage);
         if (!invocation) continue;
         const { name, args } = invocation;
+
+        const selfTargets = selfPrivilegeWriteTargets(invocation, currentCwd, cwdKnown);
+        if (
+          selfTargets.unresolved ||
+          selfTargets.targets.some((target) =>
+            expandPathTarget(target, process.env.HOME || os.homedir()) === undefined
+          )
+        ) {
+          selfPrivilegeUnresolved = true;
+        }
+        if (selfTargets.targets.some((target) =>
+          isSelfPrivilegeWrite(target, currentCwd, cwdKnown)
+        )) {
+          behaviorSet.add("self-privilege-write");
+        }
+        for (const { raw } of redirectionTargets(stage).targets.filter((target) => target.write)) {
+          if (isSelfPrivilegeWrite(pathArg(raw), currentCwd, cwdKnown)) {
+            behaviorSet.add("self-privilege-write");
+          }
+        }
 
         const inner = innerWrappedCommand(invocation);
         if (inner !== undefined) {
@@ -2375,11 +2542,14 @@ export function analyzeBashOperation(
 
   const behaviors = [...behaviorSet];
   const labels = behaviors.map(labelForBehavior);
-  const hardBlocked = behaviors.some((behavior) => behavior in HARD_BLOCK_BEHAVIORS);
+  const hardBlocked = behaviors.some((behavior) =>
+    behavior in HARD_BLOCK_BEHAVIORS || behavior === "self-privilege-write"
+  );
   const denyTier =
     !hardBlocked && behaviors.some((behavior) => behavior in DENY_TIER_BEHAVIORS);
   const requiresConfirmation =
     (analysis.requiresConfirmation ?? false) ||
+    selfPrivilegeUnresolved ||
     heredocUnterminated || // Q2: unprovable heredoc body boundary
     (!hasUI && behaviorSet.has("shutdown-reboot"));
 

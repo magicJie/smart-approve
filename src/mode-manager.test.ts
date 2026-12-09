@@ -121,6 +121,29 @@ test("legacy coverage.hub config is ignored without breaking configuration", () 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test("autoOnBlock defaults to block and prompt is parsed and persisted", () => {
+  const dir = tempDir();
+  try {
+    const defaults = new ConfigStore(silentLogger, dir);
+    assert.equal(defaults.config.autoOnBlock, "block");
+
+    fs.writeFileSync(
+      path.join(dir, "smart-approve.json"),
+      JSON.stringify({ autoOnBlock: "prompt", customKey: "keep-me" }),
+    );
+    const store = new ConfigStore(silentLogger, dir);
+    assert.equal(store.config.autoOnBlock, "prompt");
+    store.update({ autoOnBlock: "block" });
+    store.persist();
+    const saved: unknown = JSON.parse(fs.readFileSync(path.join(dir, "smart-approve.json"), "utf-8"));
+    assert.ok(saved && typeof saved === "object" && "autoOnBlock" in saved && "customKey" in saved);
+    assert.equal(saved.autoOnBlock, "block");
+    assert.equal(saved.customKey, "keep-me");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("autoAllowBehaviors parses string arrays and applies to the analyzer", () => {
   const dir = tempDir();
   fs.writeFileSync(

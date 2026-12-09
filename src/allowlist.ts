@@ -15,12 +15,45 @@ import { normalize, commandFileTargets } from "./behaviors";
 import { matchCommandGlob, expandHomeLiteral, resolveFilesystemPathCandidates, semanticPathCandidates } from "./paths";
 import type { Logger } from "./logger";
 
-/** Normalize a key for dedup: tool + normalized-content + cwd. */
-function makeAllowKey(tool: string, content: string, cwd: string): string {
+const LOCK_RETRY_WAIT = new Int32Array(new SharedArrayBuffer(4));
+
+/** Resolve the permission identity independently for each host profile. */
+export function resolveApprovalProfile(env: NodeJS.ProcessEnv = process.env): string {
+  if ("OMP_PROFILE" in env) return env.OMP_PROFILE?.trim() || "default";
+  if ("PI_PROFILE" in env) return env.PI_PROFILE?.trim() || "default";
+  const agentDir = env.ORCA_OMP_SOURCE_AGENT_DIR?.trim();
+  if (agentDir) {
+    const candidates = semanticPathCandidates(agentDir, process.cwd());
+    const canonical = path.resolve(candidates[candidates.length - 1] ?? agentDir);
+    if (/[\\/]\.omp[\\/]agent[\\/]?$/.test(canonical) || /[\\/]\.pi[\\/]agent[\\/]?$/.test(canonical)) {
+      return "default";
+    }
+    const home = env.HOME?.trim() || process.env.HOME || os.homedir();
+    const profileRoots = [
+      path.join(home, ".omp", "profiles"),
+      path.join(home, ".pi", "profiles"),
+    ];
+    for (const root of profileRoots) {
+      const relative = path.relative(root, canonical);
+      const segments = relative.split(path.sep);
+      if (
+        segments.length === 2 &&
+        segments[0] && segments[0] !== ".." &&
+        segments[1] === "agent" &&
+        !path.isAbsolute(relative)
+      ) return segments[0];
+    }
+    return `dir:${canonical}`;
+  }
+  return "default";
+}
+
+/** Normalize a key for dedup: profile + tool + normalized-content + cwd. */
+function makeAllowKey(tool: string, content: string, cwd: string, profile: string): string {
   const normalized = tool === "bash"
     ? normalize(content)
     : path.resolve(cwd, content);
-  return `${tool}::${normalized}::${cwd}`;
+  return `${profile}::${tool}::${normalized}::${cwd}`;
 }
 
 /**
@@ -32,7 +65,11 @@ export class AllowList {
   private permanent: AllowEntry[];
   private readonly allowListPath: string;
 
-  constructor(allowListPath: string, private readonly logger?: Logger) {
+  constructor(
+    allowListPath: string,
+    private readonly logger?: Logger,
+    private readonly profile: () => string = () => "default",
+  ) {
     this.allowListPath = allowListPath;
     this.permanent = this.loadPermanent();
   }
@@ -52,14 +89,32 @@ export class AllowList {
     return [];
   }
 
-  /** Save permanent allow-list to disk. */
+  /** Save permanent allow-list to disk atomically. */
   private savePermanent(): void {
+    const temporaryPath = `${this.allowListPath}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
     try {
       const dir = path.dirname(this.allowListPath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(this.allowListPath, JSON.stringify({ permanent: this.permanent }, null, 2), "utf-8");
+      let mode = 0o600;
+      try {
+        mode = fs.statSync(this.allowListPath).mode & 0o777;
+      } catch {
+        // A new allow-list starts private regardless of the process umask.
+      }
+      fs.writeFileSync(
+        temporaryPath,
+        JSON.stringify({ permanent: this.permanent }, null, 2),
+        { encoding: "utf-8", mode },
+      );
+      fs.renameSync(temporaryPath, this.allowListPath);
     } catch {
       // best-effort; don't block execution
+    } finally {
+      try {
+        fs.unlinkSync(temporaryPath);
+      } catch {
+        // Rename succeeded or the temporary file was never created.
+      }
     }
   }
 
@@ -73,11 +128,12 @@ export class AllowList {
    * domain check fail so the command falls back to normal approval.
    */
   isAllowed(tool: string, content: string, cwd: string, analysisCwd = cwd): boolean {
-    const key = makeAllowKey(tool, content, cwd);
+    const profile = this.profile();
+    const key = makeAllowKey(tool, content, cwd, profile);
     if (this.sessionAllows.has(key)) return true;
     const normalized = tool === "bash" ? normalize(content) : path.resolve(cwd, content);
     return this.permanent.some((e) => {
-      if (e.tool !== tool) return false;
+      if ((e.profile ?? "default") !== profile || e.tool !== tool) return false;
       const scoped = typeof e.pattern === "string" || typeof e.domain === "string";
       if (!scoped) return e.key === normalized && e.cwd === cwd;
       if (typeof e.pattern === "string" && !matchCommandGlob(e.pattern, normalized)) return false;
@@ -145,22 +201,66 @@ export class AllowList {
 
   /** Record a session allow. */
   rememberSession(tool: string, content: string, cwd: string): void {
-    this.sessionAllows.add(makeAllowKey(tool, content, cwd));
+    this.sessionAllows.add(makeAllowKey(tool, content, cwd, this.profile()));
   }
 
   /** Record a permanent allow (persisted to disk). */
   rememberPermanent(tool: string, content: string, cwd: string): void {
+    const profile = this.profile();
     const entry: AllowEntry = {
+      profile,
       tool,
       key: tool === "bash" ? normalize(content) : path.resolve(cwd, content),
       cwd,
       timestamp: new Date().toISOString(),
     };
-    this.permanent = this.permanent.filter(
-      (e) => !(e.tool === entry.tool && e.key === entry.key && e.cwd === entry.cwd),
-    );
-    this.permanent.push(entry);
-    this.savePermanent();
+    const lockPath = `${this.allowListPath}.lock`;
+    let lockFd: number | undefined;
+    try {
+      fs.mkdirSync(path.dirname(this.allowListPath), { recursive: true });
+      while (lockFd === undefined) {
+        try {
+          lockFd = fs.openSync(lockPath, "wx", 0o600);
+        } catch (error) {
+          const code = error && typeof error === "object" && "code" in error
+            ? error.code
+            : undefined;
+          if (code !== "EEXIST") throw error;
+          try {
+            if (Date.now() - fs.statSync(lockPath).mtimeMs > 10_000) {
+              fs.unlinkSync(lockPath);
+              continue;
+            }
+          } catch {
+            continue; // The lock disappeared or cannot be stat'ed; retry open.
+          }
+          Atomics.wait(LOCK_RETRY_WAIT, 0, 0, 5);
+        }
+      }
+
+      // Re-read inside the inter-process critical section: another host may
+      // have saved a disjoint grant after this instance was constructed.
+      this.permanent = this.loadPermanent().filter(
+        (e) => !((e.profile ?? "default") === profile && e.tool === entry.tool && e.key === entry.key && e.cwd === entry.cwd),
+      );
+      this.permanent.push(entry);
+      this.savePermanent();
+    } catch {
+      // Decision persistence remains best-effort; never block the operation.
+    } finally {
+      if (lockFd !== undefined) {
+        try {
+          fs.closeSync(lockFd);
+        } catch {
+          // The descriptor may already be closed after a host failure.
+        }
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {
+          // Another cleanup path already removed it.
+        }
+      }
+    }
   }
 }
 
