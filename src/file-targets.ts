@@ -910,7 +910,7 @@ export function splitHeredocWork(command: string): HeredocWork {
       if (j === wordStart) continue;
       const word = evaluateShellWord(line.slice(wordStart, j));
       const prefix = currentItem!.text.slice(0, currentItem!.text.length - line.length) + line.slice(0, i);
-      pendingDeclarations.push({ id: nextId++, word, dash, quoted, prefix, item: itemIndex, group: groupIndex });
+      pendingDeclarations.push({ id: nextId++, word, dash, quoted, prefix: `${prefix}\n${line.slice(j)}`, item: itemIndex, group: groupIndex });
       bodies[nextId - 1] = "";
       hadHeredoc = true;
       i = j - 1;

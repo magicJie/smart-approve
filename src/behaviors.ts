@@ -292,8 +292,11 @@ export function analyzeCommand(command: string, options: AnalyzeOptions = {}): D
     if (depth > 8 || !text) return;
     const heredocs = splitHeredocWork(text);
     for (const item of heredocs.bodies) {
-      const invocation = commandAndArgs(item.prefix);
-      if (invocation && INTERPRETERS.has(invocation.name)) scan(item.body, cwd, depth + 1);
+      const interpreter = splitCommandSegments(item.prefix).some((part) => {
+        const invocation = commandAndArgs(part);
+        return invocation !== undefined && INTERPRETERS.has(invocation.name);
+      });
+      if (interpreter) scan(item.body, cwd, depth + 1);
     }
     for (const item of heredocs.items) {
       for (const expansion of item.expansions) {

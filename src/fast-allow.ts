@@ -22,6 +22,7 @@ const TABLE: Record<string, ReadonlyRule> = {
     deny: ["-c", "--output", "--open-files-in-pager"],
   },
   orca: {}, sre: {}, ssh: {}, cd: {},
+  systemctl: { subs: ["status"] }, docker: { subs: ["ps"] }, kubectl: { subs: ["get"] },
 };
 
 const WRAPPERS: Record<string, true> = Object.fromEntries(
@@ -136,10 +137,12 @@ function validXxd(args: string[]): boolean {
 }
 
 function gitSubcommand(args: string[]): string | undefined {
-  const valueOptions = new Set(["-C", "--git-dir", "--work-tree", "-c"]);
   let index = 0;
   while (index < args.length && args[index].startsWith("-")) {
-    index += valueOptions.has(args[index]) ? 2 : 1;
+    const arg = args[index];
+    if (["-C", "--git-dir", "--work-tree"].includes(arg)) { index += 2; continue; }
+    if (arg === "--no-pager" || arg.startsWith("--git-dir=") || arg.startsWith("--work-tree=")) { index++; continue; }
+    return undefined;
   }
   return args[index];
 }
@@ -182,7 +185,7 @@ function validInvocation(stage: string, depth: number): boolean {
   if (name === "sre") return ["check", "status", "ps", "logs", "health", "inspect", "list", "diff", "version", "-h", "--help"].includes(args[0]);
   const rule = TABLE[name];
   if (!rule || hasDeniedFlag(args, rule.deny ?? [])) return false;
-  const sub = name === "git" ? gitSubcommand(args) : undefined;
+  const sub = name === "git" ? gitSubcommand(args) : args.find((arg) => !arg.startsWith("-"));
   if (name === "git" && sub === "grep" && hasDeniedFlag(args, ["-O"])) return false;
   if (rule.subs) {
     return sub !== undefined && rule.subs.includes(sub);
