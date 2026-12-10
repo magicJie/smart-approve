@@ -14,7 +14,7 @@ import {
   type CommandInvocation,
 } from "./paths";
 import { isFastAllow } from "./fast-allow";
-import { quoteShellArgument } from "./file-targets";
+import { quoteShellArgument, splitHeredocWork } from "./file-targets";
 export { extractSimpleFileTargets, quoteShellArgument, isSensitiveWorkingDirectory } from "./file-targets";
 
 const LABELS: Record<string, { en: string; zh: string }> = {
@@ -52,20 +52,6 @@ interface AnalyzeOptions {
 interface Target { value: string; cwd: string }
 interface TargetResult { targets: Target[]; undeterminable: boolean }
 
-function maskHeredocs(command: string): {
-  text: string;
-  undeterminable: boolean;
-  bodies: { prefix: string; body: string; quoted: boolean }[];
-} {
-  const bodies: { prefix: string; body: string; quoted: boolean }[] = [];
-  const text = command.replace(/^(.*?)<<-?[ \t]*(['"]?)([A-Za-z0-9_]+)\2([^\n]*)\n([\s\S]*?)^[ \t]*\3[ \t]*$/gm,
-    (_whole, prefix: string, quote: string, _delimiter: string, tail: string, body: string) => {
-      bodies.push({ prefix: `${prefix}${tail}`, body, quoted: quote !== "" });
-      return `${prefix}${tail}\n`;
-    });
-  return { text, undeterminable: /<<(?!<)/.test(text), bodies };
-}
-
 function within(candidate: string, root: string): boolean {
   return candidate === root || candidate.startsWith(root === "/" ? "/" : `${root}/`);
 }
@@ -88,7 +74,11 @@ function rawOperands(invocation: CommandInvocation): string[] {
       continue;
     }
     if (options && arg === "--") { options = false; continue; }
-    if (options && OPTION_VALUES.has(arg)) { i++; continue; }
+    if (options && OPTION_VALUES.has(arg)) {
+      if (arg === "-f" && ["mv", "rm", "cp", "ln"].includes(invocation.name)) continue;
+      i++;
+      continue;
+    }
     if (options && arg.startsWith("-")) continue;
     result.push(raw);
   }
@@ -191,6 +181,7 @@ function redirectionTargets(stage: string, cwd: string, home: string, includeInp
     }
     if (ch === "'" || ch === '"') { quote = ch; continue; }
     if (ch === "\\") { i++; continue; }
+    if (ch === "#" && (i === 0 || /[\s;&|]/.test(stage[i - 1]))) break;
     if (ch !== ">" && !(includeInput && ch === "<")) continue;
     if (stage[i + 1] === "(") { undeterminable = true; continue; }
     if (ch === "<" && ["<", "&"].includes(stage[i + 1])) {
@@ -299,17 +290,17 @@ export function analyzeCommand(command: string, options: AnalyzeOptions = {}): D
   let strictPathHint = false;
   const scan = (text: string, cwd: string, depth: number): void => {
     if (depth > 8 || !text) return;
-    const heredocs = maskHeredocs(text);
+    const heredocs = splitHeredocWork(text);
     for (const item of heredocs.bodies) {
       const invocation = commandAndArgs(item.prefix);
       if (invocation && INTERPRETERS.has(invocation.name)) scan(item.body, cwd, depth + 1);
-      if (!item.quoted) {
-        for (const substitution of item.body.matchAll(/\$\(([\s\S]*?)\)|`([^`]+)`/g)) {
-          scan(substitution[1] ?? substitution[2] ?? "", cwd, depth + 1);
-        }
+    }
+    for (const item of heredocs.items) {
+      for (const expansion of item.expansions) {
+        for (const body of expansion.bodies) scan(body, cwd, depth + 1);
       }
     }
-    text = heredocs.text;
+    text = heredocs.items.map((item) => item.text).join("\n");
     if (/(?:^|[;&|])\s*:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/.test(text)) found.add("fork-bomb");
     if (/(?:>&|<&|>|<)\s*(?:\d+)?\/dev\/(?:tcp|udp)\//.test(text)) found.add("reverse-shell-pivot");
     for (const substitution of text.matchAll(/\$\(([\s\S]*?)\)|`([^`]+)`|<\(([\s\S]*?)\)|>\(([\s\S]*?)\)/g)) {

@@ -127,7 +127,7 @@ export class EvalToolGate extends ToolGate {
         continue;
       }
       const baseCwd = currentCwd ?? sessionCwd;
-      const candidates = resolveFilesystemPathCandidates(target, baseCwd);
+      const candidates = semanticPathCandidates(target, baseCwd);
       const resolvedCwd = candidates[candidates.length - 1] ?? path.resolve(baseCwd, target);
       if (isSensitiveWorkingDirectory(resolvedCwd, sessionCwd)) sensitiveCwd = true;
       writeCwds.push(...candidates);

@@ -332,6 +332,27 @@ test("Eval semantic candidates resolve symlinks before parent traversal", async 
   }
 });
 
+test("Eval chdir resolves symlinks before parent traversal", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-eval-chdir-"));
+  try {
+    const strict = path.join(root, "strict");
+    const nested = path.join(strict, "nested");
+    fs.mkdirSync(nested, { recursive: true });
+    const alias = path.join(root, "alias");
+    fs.symlinkSync(nested, alias, "dir");
+    const destination = `${alias}/..`;
+    const h = makeHarness({ mode: "auto", strictPaths: [strict] });
+    const result = await run(EvalToolGate, h, {
+      language: "js",
+      code: `process.chdir(${JSON.stringify(destination)}); await write('.smoke', 'x')`,
+    });
+    assert.equal(code(result), "HARD_BLOCK");
+    assert.equal(h.calls.analyze, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Bash explicit protected writes fail closed unattended including output options", async () => {
   for (const command of ["echo x > .git/config", "sort -o .git/config input", "mv .env /tmp/protected-source-moved"]) {
     const h = makeHarness({ mode: "auto", autoInHeadless: true }, { hasUI: false });

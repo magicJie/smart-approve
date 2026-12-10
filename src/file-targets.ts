@@ -749,6 +749,7 @@ interface HeredocWorkItem {
 
 interface HeredocWork {
   items: HeredocWorkItem[];
+  bodies: { prefix: string; body: string; quoted: boolean }[];
   unterminated: boolean;
 }
 
@@ -758,7 +759,7 @@ interface HeredocWork {
  *  segment's group index.  Quoted bodies are data and vanish.  An
  *  unterminated heredoc sets `unterminated` (Q2).  A trailing empty
  *  fragment from `split("\n")` is NOT a real blank line (N1). */
-function splitHeredocWork(command: string): HeredocWork {
+export function splitHeredocWork(command: string): HeredocWork {
   // U1: scan heredocs on PHYSICAL lines first; continuation folding happens
   // per completed command item, never across a heredoc body.  Body lines
   // stay verbatim and never touch the command lexical state.
@@ -766,11 +767,12 @@ function splitHeredocWork(command: string): HeredocWork {
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   const items: HeredocWorkItem[] = [];
   const delimiters: {
-    id: number; word: string; dash: boolean; quoted: boolean;
+    id: number; word: string; dash: boolean; quoted: boolean; prefix: string;
     item: number; group: number;
   }[] = [];
   const bodies: string[] = [];
   const expansions: { item: number; group: number; bodies: string[] }[] = [];
+  const bodyRecords: HeredocWork["bodies"] = [];
   let quote: string | undefined;
   let currentItem: HeredocWorkItem | undefined;
   let groupIndex = 0;
@@ -783,7 +785,8 @@ function splitHeredocWork(command: string): HeredocWork {
   const pendingDeclarations: typeof delimiters = [];
   let pendingBodyLine = ""; // K2/M1: unquoted logical body line being joined
 
-  const finishBody = (id: number, item: number, group: number, quoted: boolean): void => {
+  const finishBody = (id: number, item: number, group: number, prefix: string, quoted: boolean): void => {
+    bodyRecords.push({ prefix, body: bodies[id] ?? "", quoted });
     if (quoted) return;
     const subs = findHeredocSubstitutions(bodies[id] ?? "");
     if (subs.length > 0) expansions.push({ item, group, bodies: subs });
@@ -806,7 +809,7 @@ function splitHeredocWork(command: string): HeredocWork {
       pendingBodyLine = "";
       const candidate = current.dash ? logicalLine.replace(/^\t+/, "") : logicalLine;
       if (candidate === current.word) {
-        finishBody(current.id, current.item, current.group, current.quoted);
+        finishBody(current.id, current.item, current.group, current.prefix, current.quoted);
         delimiters.shift();
         currentItem = undefined;
         continue;
@@ -906,7 +909,8 @@ function splitHeredocWork(command: string): HeredocWork {
       // value is "" (body ends at an empty line) — distinct from no word.
       if (j === wordStart) continue;
       const word = evaluateShellWord(line.slice(wordStart, j));
-      pendingDeclarations.push({ id: nextId++, word, dash, quoted, item: itemIndex, group: groupIndex });
+      const prefix = currentItem!.text.slice(0, currentItem!.text.length - line.length) + line.slice(0, i);
+      pendingDeclarations.push({ id: nextId++, word, dash, quoted, prefix, item: itemIndex, group: groupIndex });
       bodies[nextId - 1] = "";
       hadHeredoc = true;
       i = j - 1;
@@ -933,7 +937,7 @@ function splitHeredocWork(command: string): HeredocWork {
     pendingBodyLine = "";
   }
   const unterminated = delimiters.length > 0 || pendingDeclarations.length > 0;
-  for (const d of [...delimiters, ...pendingDeclarations]) finishBody(d.id, d.item, d.group, d.quoted);
+  for (const d of [...delimiters, ...pendingDeclarations]) finishBody(d.id, d.item, d.group, d.prefix, d.quoted);
   for (const exp of expansions) items[exp.item]?.expansions.push({ group: exp.group, bodies: exp.bodies });
 
   // Collapse continuations per COMMAND item only — heredoc bodies were
@@ -941,8 +945,8 @@ function splitHeredocWork(command: string): HeredocWork {
   for (const item of items) item.text = collapseLineContinuations(item.text);
 
   // S2: no heredoc anywhere → preserve the original whole-text pipeline.
-  if (!hadHeredoc) return { items: [{ text: command, expansions: [] }], unterminated: false };
-  return { items, unterminated };
+  if (!hadHeredoc) return { items: [{ text: command, expansions: [] }], bodies: [], unterminated: false };
+  return { items, bodies: bodyRecords, unterminated };
 }
 
 /** Split at ;, &&, ||, newline, bare & and parens — but NOT single `|`

@@ -135,6 +135,15 @@ function validXxd(args: string[]): boolean {
   return files <= 1;
 }
 
+function gitSubcommand(args: string[]): string | undefined {
+  const valueOptions = new Set(["-C", "--git-dir", "--work-tree", "-c"]);
+  let index = 0;
+  while (index < args.length && args[index].startsWith("-")) {
+    index += valueOptions.has(args[index]) ? 2 : 1;
+  }
+  return args[index];
+}
+
 function validInvocation(stage: string, depth: number): boolean {
   const tokens = roughTokenize(stage);
   let index = 0;
@@ -142,13 +151,15 @@ function validInvocation(stage: string, depth: number): boolean {
   if (index >= tokens.length) return false;
   const program = evaluateShellWord(tokens[index]);
   const normalizedProgram = path.posix.normalize(program);
+  let ruleProgram = normalizedProgram;
   if (program.includes("/")) {
     if (program.split(/[\\/]+/).includes("..")) return false;
     let realProgram: string;
     try { realProgram = fs.realpathSync(program); } catch { return false; }
     if (!TRUSTED_EXECUTABLE_DIRECTORIES.has(path.posix.dirname(realProgram))) return false;
+    ruleProgram = realProgram;
   }
-  const name = path.posix.basename(normalizedProgram).toLowerCase();
+  const name = path.posix.basename(ruleProgram).toLowerCase();
   const rawArgs = tokens.slice(index + 1);
   const args = rawArgs.map(evaluateShellWord);
   if (WRAPPERS[name]) return false;
@@ -171,9 +182,9 @@ function validInvocation(stage: string, depth: number): boolean {
   if (name === "sre") return ["check", "status", "ps", "logs", "health", "inspect", "list", "diff", "version", "-h", "--help"].includes(args[0]);
   const rule = TABLE[name];
   if (!rule || hasDeniedFlag(args, rule.deny ?? [])) return false;
-  if (name === "git" && args[0] === "grep" && hasDeniedFlag(args, ["-O"])) return false;
+  const sub = name === "git" ? gitSubcommand(args) : undefined;
+  if (name === "git" && sub === "grep" && hasDeniedFlag(args, ["-O"])) return false;
   if (rule.subs) {
-    const sub = args.find((arg) => !arg.startsWith("-"));
     return sub !== undefined && rule.subs.includes(sub);
   }
   return true;

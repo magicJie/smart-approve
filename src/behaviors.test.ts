@@ -45,6 +45,19 @@ test("L1 preserves heredoc declaration tails and mv source writes", () => {
   const strictHeredoc = analyzeCommand("cat <<EOF > /data/sre-bsj/out\nbody\nEOF", { strictPaths: ["/data/sre-bsj"] });
   assert.equal(strictHeredoc.hardBlocked, true);
   assert.ok(strictHeredoc.behaviors.includes("strict-path-write"));
+  for (const command of [
+    "mv -f /data/sre-bsj/a /tmp/b",
+    "cp -f /tmp/a /data/sre-bsj/b",
+    "ln -f /tmp/a /data/sre-bsj/b",
+  ]) {
+    const analysis = analyzeCommand(command, { strictPaths: ["/data/sre-bsj"] });
+    assert.equal(analysis.hardBlocked, true, command);
+    assert.ok(analysis.behaviors.includes("strict-path-write"), command);
+  }
+  hard("rm -f /", "delete-root-or-home");
+  hard("sh <<'EOF'\nrm -rf /\nEOF", "delete-root-or-home");
+  const comment = analyzeCommand("cat /tmp/file # <<EOF > /etc/shadow\nbody\nEOF");
+  assert.equal(comment.hardBlocked, false, comment.behaviors.join(","));
 });
 
 test("file target extraction marks incomplete commands undeterminable", () => {
@@ -160,7 +173,7 @@ test("strictPaths blocks only confirmed write targets", () => {
 
 test("L2 allows simple read-only pipelines and exact null/fd redirections", () => {
   for (const command of [
-    "git status", "rg foo src | head -n 5", "fd . src", "find src -type f",
+    "git status", "git -C repo status", "git --git-dir repo grep foo", "rg foo src | head -n 5", "fd . src", "find src -type f",
     "echo hello", "printf '%s' hello", "sort src/list", "uniq input.txt",
     "hostname", "hostname -s", "date", "xxd file", "tree src",
     "echo hello > /dev/null", "echo hello 2>&1", "echo hello >&-",
@@ -172,6 +185,7 @@ test("L2 rejects every named execution and output bypass", () => {
   for (const command of [
     "rg --pre cat foo", "rg --pre-glob=x foo", "fd -x rm", "fd -X rm", "fd --exec=rm", "fd --exec-batch rm",
     "git -c core.pager=sh status", "git diff --output=x", "git log --output=x", "git grep -Ovim foo", "git grep -nO foo", "git grep -iO foo", "git grep --open-files-in-pager=x foo",
+    "git -C repo grep -O foo", "git -C repo grep -nO foo", "git --git-dir repo grep -nO foo", "git --work-tree=repo grep -iO foo",
     "tree -o out", "uniq input.txt output.txt", "xxd -r input", "hostname newname", "date -s now", "date --set=now",
     "sort -o out input", "sort --output=out input", "find . -exec rm {} +", "find . -execdir rm {} +",
     "find . -ok rm {} ;", "find . -okdir rm {} ;", "find . -delete", "find . -fls out", "find . -fprint out",
@@ -229,6 +243,9 @@ test("L2 rejects adversarial paths, assignments, clusters, heredoc tails, and SS
     const link = path.join(root, "cat");
     fs.symlinkSync("/bin/cat", link);
     assert.equal(isFastAllow(`${link} file`), true, "real target remains trusted");
+    const dangerousLink = path.join(root, "ls");
+    fs.symlinkSync("/bin/rm", dangerousLink);
+    assert.equal(isFastAllow(`${dangerousLink} file`), false, "rule uses the real rm basename");
     const payload = path.join(root, "payload");
     fs.writeFileSync(payload, "#!/bin/sh\n", { mode: 0o700 });
     fs.unlinkSync(link);
