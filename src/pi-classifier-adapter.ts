@@ -16,6 +16,7 @@ export class PiClassifierDecisionAdapter extends NativeDecisionAdapter {
     input: NativeDecisionInput,
     t: I18n,
     signal?: AbortSignal,
+    deadline?: number,
   ): Promise<NativeDecisionAttempt> {
     const selected = this.parseSelector(modelSpec);
     if (!registry?.getModelOfType || !selected) return { matched: false };
@@ -40,9 +41,13 @@ export class PiClassifierDecisionAdapter extends NativeDecisionAdapter {
           questions: this.protocol.questions(t),
         }, {
           signal: requestSignal,
-          ...(this.timeoutMs > 0 ? { timeoutMs: this.timeoutMs } : {}),
+          ...(deadline === undefined
+            ? this.timeoutMs > 0 ? { timeoutMs: this.timeoutMs } : {}
+            : Math.max(0, deadline - Date.now()) > 0
+              ? { timeoutMs: Math.max(0, deadline - Date.now()) }
+              : {}),
         }),
-      );
+      deadline);
       if (
         typeof result === "object"
         && result !== null
@@ -54,7 +59,7 @@ export class PiClassifierDecisionAdapter extends NativeDecisionAdapter {
         this.logger.log(`Pi classifier failed: ${typeof error === "string" ? error : String(result.stopReason)}`);
         return { matched: true, analysis: null };
       }
-      const analysis = this.protocol.parse(result);
+      const analysis = this.protocol.parse(result, input.subject);
       if (!analysis) this.logger.log("Pi classifier returned an invalid answer");
       return { matched: true, analysis };
     } catch (e) {

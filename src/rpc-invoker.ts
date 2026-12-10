@@ -45,6 +45,9 @@ interface RpcFrame {
 interface PendingPrompt {
   resolve: (text: string | null) => void;
   timer: ReturnType<typeof setTimeout> | undefined;
+  graceTimer?: ReturnType<typeof setTimeout>;
+  signal?: AbortSignal;
+  onAbort?: () => void;
   /** Accumulated text_delta deltas from message_update frames, used when
    *  agent_end.messages carries no assistant text. */
   deltaBuffer: string;
@@ -84,10 +87,28 @@ export class RpcModelInvoker {
     timeoutMs: number;
     signal?: AbortSignal;
   }): Promise<string | null> {
-    // Serialize prompts: one analysis at a time over the shared connection.
-    // A rejected prior spawn must not poison this prompt.
-    this.chain = enqueueSerialized(this.chain, () => this.runPrompt(model, promptText, opts));
-    return this.chain;
+    const controller = new AbortController();
+    const onParentAbort = (): void => controller.abort();
+    if (opts.signal?.aborted) controller.abort();
+    else opts.signal?.addEventListener("abort", onParentAbort, { once: true });
+
+    const operation = enqueueSerialized(this.chain, () =>
+      this.runPrompt(model, promptText, { signal: controller.signal }));
+    this.chain = operation;
+    if (opts.timeoutMs <= 0) {
+      return operation.finally(() => opts.signal?.removeEventListener("abort", onParentAbort));
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const { promise: deadline, resolve: resolveDeadline } = Promise.withResolvers<null>();
+    timer = setTimeout(() => {
+      controller.abort();
+      resolveDeadline(null);
+    }, opts.timeoutMs);
+    return Promise.race([operation, deadline]).finally(() => {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onParentAbort);
+    });
   }
 
   /** Kill the child process for model changes or idle reaping. */
@@ -103,7 +124,8 @@ export class RpcModelInvoker {
     this.proc = null;
     this.rl?.close();
     this.rl = null;
-    this.pending = null;
+    this.settle(null);
+    this.proc = null;
     this.spawnPromise = null;
   }
 
@@ -118,19 +140,30 @@ export class RpcModelInvoker {
   private async runPrompt(
     model: string,
     promptText: string,
-    opts: { timeoutMs: number; signal?: AbortSignal },
+    opts: { signal?: AbortSignal },
   ): Promise<string | null> {
     if (opts.signal?.aborted) return null;
 
-    // Ensure the child runs with the requested model; respawn on spec change.
-    // (When the model matches and the child is healthy, reuse it as-is —
-    // extension loading and startup are paid once per host session.)
     if (model !== this.currentModel || !this.isAlive) {
       this.logger.log(`rpc: model change ${this.currentModel ?? "(none)"} -> ${model}, restarting`);
       this.kill();
-      this.spawnPromise = this.spawn(model);
-      await this.spawnPromise;
+      const spawnTask = this.spawn(model);
+      this.spawnPromise = spawnTask;
+      const spawnAbort = Promise.withResolvers<null>();
+      const onSpawnAbort = (): void => {
+        this.kill();
+        spawnAbort.resolve(null);
+      };
+      if (opts.signal?.aborted) onSpawnAbort();
+      else opts.signal?.addEventListener("abort", onSpawnAbort, { once: true });
+      try {
+        const ready = await Promise.race([spawnTask.then(() => "ready"), spawnAbort.promise]);
+        if (ready === null || opts.signal?.aborted) return null;
+      } finally {
+        opts.signal?.removeEventListener("abort", onSpawnAbort);
+      }
     }
+    if (opts.signal?.aborted) return null;
 
     // Cancel any pending idle reap — the child is active again.
     if (this.idleTimer) {
@@ -142,16 +175,13 @@ export class RpcModelInvoker {
     this.logger.log(`rpc: prompt ${id} model=${model}`);
 
     const { promise, resolve } = Promise.withResolvers<string | null>();
-    const pending: PendingPrompt = { resolve, timer: undefined, deltaBuffer: "" };
+    const pending: PendingPrompt = {
+      resolve,
+      timer: undefined,
+      deltaBuffer: "",
+      signal: opts.signal,
+    };
     this.pending = pending;
-
-    // Reap the child after the idle window if no further prompt arrives.
-    if (opts.timeoutMs > 0) {
-      pending.timer = setTimeout(() => {
-        this.logger.log(`rpc: prompt ${id} timed out after ${opts.timeoutMs}ms, aborting`);
-        this.abort();
-      }, opts.timeoutMs);
-    }
 
     promise.finally(() => {
       // Prompt settled — arm the idle reaper for the next quiet window.
@@ -167,10 +197,12 @@ export class RpcModelInvoker {
       this.logger.log(`rpc: prompt ${id} aborted by signal`);
       this.abort();
     };
+    pending.onAbort = onAbort;
     if (opts.signal) {
       if (opts.signal.aborted) onAbort();
       else opts.signal.addEventListener("abort", onAbort, { once: true });
     }
+    if (opts.signal?.aborted) return promise;
 
     this.write({
       id,
@@ -356,6 +388,8 @@ export class RpcModelInvoker {
     if (!p) return;
     this.pending = null;
     clearTimeout(p.timer);
+    clearTimeout(p.graceTimer);
+    if (p.signal && p.onAbort) p.signal.removeEventListener("abort", p.onAbort);
     p.resolve(text);
   }
 
@@ -364,6 +398,8 @@ export class RpcModelInvoker {
     const p = this.pending;
     this.pending = null;
     clearTimeout(p?.timer);
+    clearTimeout(p?.graceTimer);
+    if (p?.signal && p.onAbort) p.signal.removeEventListener("abort", p.onAbort);
     this.logger.log(`rpc: prompt failed: ${reason}`);
     p?.resolve(null);
   }
@@ -373,8 +409,8 @@ export class RpcModelInvoker {
     this.write({ type: "abort" });
     // If the process never settles (e.g. stuck), force-fail after a grace period.
     const p = this.pending;
-    if (p) {
-      setTimeout(() => this.settle(null), 5000);
+    if (p && !p.graceTimer) {
+      p.graceTimer = setTimeout(() => this.settle(null), 1_500);
     }
   }
 

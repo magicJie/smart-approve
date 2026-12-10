@@ -206,14 +206,6 @@ export interface ModelDecision {
   rewrite_hint?: string;
 }
 
-/** Legacy model analysis retained while adapters migrate to ModelDecision. */
-export interface RiskAnalysis {
-  risk?: string;
-  summary?: string;
-  detail?: string;
-  recommend?: string;
-}
-
 /** A detected risky behavior with localized labels. */
 export interface Behavior {
   id: string;
@@ -267,6 +259,7 @@ export interface AllowEntry {
 /** Compact excerpts of the agent's conversation history fed to the LLM. */
 export interface SessionContext {
   firstUser: string | null;
+  recentUser: string[];
   recentAssistant: string[];
 }
 

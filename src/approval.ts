@@ -12,7 +12,7 @@
  * the user) instead of being auto-approved by a regex fallback.
  */
 
-import type { AgentToolResult, ExtensionCtx, RememberChoice, RiskAnalysis } from "./types";
+import type { AgentToolResult, ExtensionCtx, RememberChoice, ModelDecision } from "./types";
 import type { SmartApproveConfig } from "./config";
 import type { AutoDecisionPolicy, PolicyDecision } from "./policy";
 import type { LoggerLike } from "./logger";
@@ -42,7 +42,7 @@ export interface ModelInvokerLike {
     model: string,
     signal?: AbortSignal,
     ctx?: ExtensionCtx,
-  ): Promise<RiskAnalysis | null>;
+  ): Promise<ModelDecision | null>;
 }
 
 export interface ApprovalDeps {
@@ -308,7 +308,7 @@ export class ApprovalFlow {
     request: ApprovalRequest,
     ctx: ExtensionCtx,
     signal?: AbortSignal,
-  ): Promise<RiskAnalysis | null> {
+  ): Promise<ModelDecision | null> {
     const { config, contextGatherer, modelInvoker, logger, t } = this.deps;
     if (!config.llmAnalysis) return null;
 
@@ -342,7 +342,7 @@ export class ApprovalFlow {
   private applyAutoDecision(
     request: ApprovalRequest,
     decision: PolicyDecision,
-    analysis: RiskAnalysis | null,
+    analysis: ModelDecision | null,
     ctx: ExtensionCtx,
   ): ApprovalOutcome {
     const { logger, t } = this.deps;
@@ -370,7 +370,7 @@ export class ApprovalFlow {
 
   private async askUser(
     request: ApprovalRequest,
-    analysis: RiskAnalysis | null,
+    analysis: ModelDecision | null,
     decision: PolicyDecision | null,
     ctx: ExtensionCtx,
     signal?: AbortSignal,
@@ -451,7 +451,7 @@ export class ApprovalFlow {
     reason: string,
     reasonText: string,
     sourceText: string,
-    analysis: RiskAnalysis | null = null,
+    analysis: ModelDecision | null = null,
   ): ApprovalOutcome {
     const analysisText = formatAnalysis(analysis, this.deps.t) ??
       this.deps.t.decisionSourceModel(modelDetail(analysis));
@@ -491,8 +491,6 @@ export class ApprovalFlow {
 }
 
 /** A compact, user-visible fingerprint of the model verdict. */
-export function modelDetail(analysis: RiskAnalysis | null): string {
-  const risk = analysis?.risk?.trim();
-  const recommend = analysis?.recommend?.trim();
-  return `risk=${risk || "unknown"}, recommend=${recommend || "unknown"}`;
+export function modelDetail(analysis: ModelDecision | null): string {
+  return analysis ? `${analysis.verdict}: ${analysis.reason}` : "no verdict";
 }

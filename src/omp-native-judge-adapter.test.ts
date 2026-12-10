@@ -34,8 +34,7 @@ test("OMP native judge reuses registry credentials and preserves high risk", asy
       return {
         judge: async () => ({
           answers: {
-            risk: { type: "choice", choice: "high" },
-            recommend: { type: "choice", choice: "allow" },
+            verdict: { type: "choice", choice: "deny_severe" },
           },
         }),
       };
@@ -48,10 +47,9 @@ test("OMP native judge reuses registry credentials and preserves high risk", asy
     async () => support,
   );
 
-  assert.deepEqual(
-    await adapter.tryAnalyze(registry, `${model.provider}/${model.id}`, input, translations),
-    { matched: true, analysis: { risk: "high", recommend: "allow" } },
-  );
+  const result = await adapter.tryAnalyze(registry, `${model.provider}/${model.id}`, input, translations);
+  assert.equal(result.matched, true);
+  assert.equal(result.matched && result.analysis?.verdict, "deny_severe");
   assert.deepEqual(receivedConnection, {
     apiKey: "registry-token",
     headers: { "x-model-route": "catalog" },
@@ -165,8 +163,7 @@ test("OMP's built-in loader uses the real NativeJudge transport", async () => {
       return Response.json({
         model: "local-native-judge",
         answers: {
-          risk: { type: "choice", choice: "high", probabilities: { low: 0, medium: 0.1, high: 0.9 }, confidence: 0.9 },
-          recommend: { type: "choice", choice: "deny", probabilities: { allow: 0.05, deny: 0.95 }, confidence: 0.95 },
+          verdict: { type: "choice", choice: "deny_severe", probabilities: { allow: 0, rewrite: 0, deny_offtask: 0.1, deny_severe: 0.9 }, confidence: 0.9 },
         },
         usage: { input_tokens: 11, output_tokens: 0, cost: 0 },
       });
@@ -184,15 +181,14 @@ test("OMP's built-in loader uses the real NativeJudge transport", async () => {
   const adapter = new OmpNativeJudgeDecisionAdapter(new NativeDecisionProtocol(), 5_000, silentLogger);
 
   try {
-    assert.deepEqual(
-      await adapter.tryAnalyze(registry, `${model.provider}/${model.id}`, input, translations),
-      { matched: true, analysis: { risk: "high", recommend: "deny" } },
-    );
+    const result = await adapter.tryAnalyze(registry, `${model.provider}/${model.id}`, input, translations);
+    assert.equal(result.matched, true);
+    assert.equal(result.matched && result.analysis?.verdict, "deny_severe");
     assert.equal(requestPath, "/api/alpha/decisions");
     assert.equal(authorization, "Bearer local-token");
     assert.equal(routeHeader, "catalog");
     assert.equal(requestModel, model.id);
-    assert.deepEqual(questionNames.sort(), ["recommend", "risk"]);
+    assert.deepEqual(questionNames, ["verdict"]);
   } finally {
     server.stop(true);
   }

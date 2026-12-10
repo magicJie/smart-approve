@@ -5,18 +5,17 @@
  * formats the LLM risk analysis into dialog body lines.
  */
 
-import type { DialogOptions, ExtensionCtx, RememberChoice, RiskAnalysis } from "./types";
+import type { DialogOptions, ExtensionCtx, RememberChoice, ModelDecision } from "./types";
 import type { I18n } from "./i18n";
 
 /** Format model analysis into dialog body lines. */
-export function formatAnalysis(analysis: RiskAnalysis | null, t: I18n): string | null {
+export function formatAnalysis(analysis: ModelDecision | null, _t: I18n): string | null {
   if (!analysis) return null;
-  const lines: string[] = [];
-  if (analysis.risk) lines.push(`${t.risk}: ${analysis.risk}`);
-  if (analysis.summary) lines.push(`${t.summary}: ${analysis.summary}`);
-  if (analysis.detail) lines.push(`${t.detail}: ${analysis.detail}`);
-  if (analysis.recommend) lines.push(`${t.recommend}: ${analysis.recommend}`);
-  return lines.length ? lines.join("\n") : null;
+  return [
+    `Verdict: ${analysis.verdict}`,
+    `Reason: ${analysis.reason}`,
+    ...(analysis.rewrite_hint ? [`Rewrite: ${analysis.rewrite_hint}`] : []),
+  ].join("\n");
 }
 
 const DIALOG_ABORTED = Symbol("dialog-aborted");

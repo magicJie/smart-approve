@@ -7,395 +7,125 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { getI18n } from "./i18n.ts";
 import { HostResolver, ModelInvoker } from "./host.ts";
 import { Logger } from "./logger.ts";
-import type { ExtensionCtx, HostModelRegistry } from "./types.ts";
+import type { ExtensionCtx, HostModelRegistry, ModelDecision } from "./types.ts";
 import type { OmpNativeJudgmentSupport } from "./omp-native-judge-adapter.ts";
 
 const translations = getI18n("en");
 const subject = "git push --force origin feature";
-const behaviorLabels = ["Force-push to a remote branch"];
+const behaviorLabels = ["force-push"];
 const contextSection = "The user asked to publish the feature branch.";
 
 function contextWithRegistry(modelRegistry: HostModelRegistry): ExtensionCtx {
-  return {
-    hasUI: true,
-    modelRegistry,
-    ui: {
-      confirm: async () => true,
-      setStatus: () => undefined,
+  return { hasUI: true, modelRegistry, ui: { confirm: async () => true, setStatus: () => undefined } };
+}
+
+function withTempLogger(run: (logger: Logger, dir: string) => Promise<void>): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-host-"));
+  return run(new Logger(dir), dir).finally(() => fs.rmSync(dir, { recursive: true, force: true }));
+}
+
+test("ModelInvoker maps one Pi classifier verdict", () => withTempLogger(async (logger) => {
+  const registry: HostModelRegistry = {
+    getModelOfType: () => ({ id: "judge", provider: "typesafe" }),
+    classify: async (_model, request) => {
+      if (!request || typeof request !== "object" || !("questions" in request) ||
+          !request.questions || typeof request.questions !== "object") throw new Error("missing questions");
+      assert.deepEqual(Object.keys(request.questions), ["verdict"]);
+      return { stopReason: "stop", answers: { verdict: { type: "choice", choice: "allow" } } };
     },
   };
-}
-
-function makeForbiddenRpcHost(logger: Logger): HostResolver {
-  const host = new HostResolver(logger);
-  host.resolve = () => {
-    throw new Error("A registered native decision model must not use chat RPC");
-  };
-  return host;
-}
-
-test("ModelInvoker routes Pi classifier models through ctx.modelRegistry.classify", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-pi-classifier-"));
-  const logger = new Logger(dir);
-  const classifierModel = { id: "jev-latest", provider: "typesafe", type: "classifier" };
-  const registry: HostModelRegistry = {
-    getModelOfType: () => classifierModel,
-    classify: async () => ({
-      stopReason: "stop",
-      answers: {
-        risk: { type: "choice", choice: "low", probabilities: {}, confidence: 1 },
-        recommend: { type: "choice", choice: "allow", probabilities: {}, confidence: 1 },
-      },
-    }),
-  };
-  const invoker = new ModelInvoker(makeForbiddenRpcHost(logger), logger, 1_000, 0);
-
+  const invoker = new ModelInvoker(new HostResolver(logger), logger, 1_000, 0);
   try {
-    const result = await invoker.analyze(
-      subject,
-      "Shell command",
-      behaviorLabels,
-      contextSection,
-      translations,
-      "typesafe/jev-latest",
-      undefined,
-      contextWithRegistry(registry),
-    );
-    assert.deepEqual(result, { risk: "low", recommend: "allow" });
+    const result = await invoker.analyze(subject, "Shell command", behaviorLabels, contextSection,
+      translations, "typesafe/judge", undefined, contextWithRegistry(registry));
+    assert.equal(result?.verdict, "allow");
   } finally {
     invoker.dispose();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
-});
+}));
 
-test("ModelInvoker routes OMP judgment models through the OMP native factory", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-omp-judge-"));
-  const logger = new Logger(dir);
+test("ModelInvoker maps one OMP judge verdict", () => withTempLogger(async (logger) => {
   const model = getBundledModel("openrouter", "~typesafe/jev-latest");
   const registry: HostModelRegistry = {
     find: () => model,
     resolver: () => "registry-token",
-    resolveModelHeaders: async () => ({ "x-model-route": "catalog" }),
-  };
-  const support: OmpNativeJudgmentSupport = {
-    isJudgmentApi: (api) => api === model.api,
-    createNativeJudge: () => ({
-      judge: async () => ({
-        answers: {
-          risk: { type: "choice", choice: "high" },
-          recommend: { type: "choice", choice: "allow" },
-        },
-      }),
-    }),
-  };
-  const invoker = new ModelInvoker(makeForbiddenRpcHost(logger), logger, 1_000, 0, async () => support);
-
-  try {
-    const result = await invoker.analyze(
-      subject,
-      "Shell command",
-      behaviorLabels,
-      contextSection,
-      translations,
-      `${model.provider}/${model.id}`,
-      undefined,
-      contextWithRegistry(registry),
-    );
-    assert.deepEqual(result, { risk: "high", recommend: "allow" });
-  } finally {
-    invoker.dispose();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("recognized native OMP failures return no verdict instead of falling back to chat", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-omp-auth-failure-"));
-  const logger = new Logger(dir);
-  const model = getBundledModel("openrouter", "~typesafe/jev-latest");
-  const registry: HostModelRegistry = {
-    find: () => model,
-    resolver: () => {
-      throw new Error("credential unavailable");
-    },
     resolveModelHeaders: async () => undefined,
   };
   const support: OmpNativeJudgmentSupport = {
     isJudgmentApi: () => true,
-  };
-  const invoker = new ModelInvoker(makeForbiddenRpcHost(logger), logger, 1_000, 0, async () => support);
-
-  try {
-    const result = await invoker.analyze(
-      subject,
-      "Shell command",
-      behaviorLabels,
-      contextSection,
-      translations,
-      `${model.provider}/${model.id}`,
-      undefined,
-      contextWithRegistry(registry),
-    );
-    assert.equal(result, null);
-  } finally {
-    invoker.dispose();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-
-test("registered OMP chat models keep the chat RPC path", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-omp-chat-"));
-  const logger = new Logger(dir);
-  let rpcResolved = false;
-  const host = new HostResolver(logger);
-  host.resolve = () => {
-    rpcResolved = true;
-    return null;
-  };
-  const chatModel = {
-    ...getBundledModel("openrouter", "~typesafe/jev-latest"),
-    id: "gpt-5.5",
-    provider: "openai-codex",
-    api: "openai-codex-responses",
-    kind: "chat" as const,
-  };
-  const registry: HostModelRegistry = {
-    find: () => chatModel,
-    resolver: () => "registry-token",
-    resolveModelHeaders: async () => undefined,
-  };
-  const invoker = new ModelInvoker(host, logger, 1_000, 0, async () => ({
-    isJudgmentApi: () => false,
-    createNativeJudge: () => {
-      throw new Error("chat models must not use the native judge factory");
-    },
-  }));
-
-  try {
-    const result = await invoker.analyze(
-      subject,
-      "Shell command",
-      behaviorLabels,
-      contextSection,
-      translations,
-      "openai-codex/gpt-5.5",
-      undefined,
-      contextWithRegistry(registry),
-    );
-    assert.equal(result, null);
-    assert.equal(rpcResolved, true);
-  } finally {
-    invoker.dispose();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("unregistered model specs retain the existing chat RPC fallback path", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-rpc-fallback-"));
-  const logger = new Logger(dir);
-  let rpcResolved = false;
-  const host = new HostResolver(logger);
-  host.resolve = () => {
-    rpcResolved = true;
-    return null;
-  };
-  const registry: HostModelRegistry = {
-    getModelOfType: () => undefined,
-    find: () => undefined,
-  };
-  const invoker = new ModelInvoker(host, logger, 1_000, 0);
-
-  try {
-    const result = await invoker.analyze(
-      subject,
-      "Shell command",
-      behaviorLabels,
-      contextSection,
-      translations,
-      "openrouter/regular-chat-model",
-      undefined,
-      contextWithRegistry(registry),
-    );
-    assert.equal(result, null);
-    assert.equal(rpcResolved, true);
-  } finally {
-    invoker.dispose();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("OMP RPC falls back instead of waiting for an exhausted default model's quota reset", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-quota-wait-"));
-  const logger = new Logger(dir);
-  const fakeHost = path.join(dir, "fake-omp");
-  fs.writeFileSync(
-    fakeHost,
-    `#!${process.execPath}
-const fs = require("node:fs");
-const readline = require("node:readline");
-const args = process.argv.slice(2);
-const configIndex = args.indexOf("--config");
-const overlay = configIndex < 0 ? "" : fs.readFileSync(args[configIndex + 1], "utf8");
-const waitForUsageReset = !/waitForUsageReset:\\s*false/.test(overlay);
-const modelIndex = args.indexOf("--model");
-const model = modelIndex < 0 ? "" : args[modelIndex + 1];
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
-rl.on("line", (line) => {
-  const frame = JSON.parse(line);
-  if (frame.type === "prompt") {
-    if (waitForUsageReset) {
-      send({ type: "response", command: "prompt", success: true, data: { agentInvoked: true } });
-    } else if (model === "@default") {
-      send({ type: "response", command: "prompt", success: false, error: "usage limit exhausted" });
-    } else {
-      send({ type: "response", command: "prompt", success: true, data: { agentInvoked: true } });
-      send({
-        type: "agent_end",
-        isTerminal: true,
-        messages: [{ role: "assistant", content: [{ type: "text", text: "{\\"risk\\":\\"low\\",\\"recommend\\":\\"allow\\"}" }] }],
-      });
-    }
-  } else if (frame.type === "abort") {
-    send({ type: "agent_end", isTerminal: true, messages: [] });
-  }
-});
-send({ type: "ready", protocolVersion: 1 });
-`,
-    { mode: 0o700 },
-  );
-  const host = new HostResolver(logger);
-  host.resolve = () => fakeHost;
-  const invoker = new ModelInvoker(host, logger, 150, 0);
-  const registry: HostModelRegistry = { find: () => undefined };
-
-  try {
-    const result = await invoker.analyze(
-      subject,
-      "Shell command",
-      behaviorLabels,
-      contextSection,
-      translations,
-      "@default",
-      undefined,
-      contextWithRegistry(registry),
-    );
-    assert.deepEqual(result, { risk: "low", recommend: "allow" });
-  } finally {
-    invoker.dispose();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-// ── Suggestion: privileged caution note reaches all three model inputs ─
-
-test("privileged caution note reaches the Pi classifier state", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-pi-note-"));
-  const logger = new Logger(dir);
-  const note = translations.promptPrivilegedNote;
-  let detected: unknown;
-  const classifierModel = { id: "jev-latest", provider: "typesafe", type: "classifier" };
-  const registry: HostModelRegistry = {
-    getModelOfType: () => classifierModel,
-    classify: async (_model, request) => {
-      if (typeof request === "object" && request !== null && "state" in request) {
-        const state = request.state;
-        if (typeof state === "object" && state !== null && "detectedBehaviors" in state) {
-          detected = state.detectedBehaviors;
-        }
-      }
-      return {
-        stopReason: "stop",
-        answers: {
-          risk: { type: "choice", choice: "low", probabilities: {}, confidence: 1 },
-          recommend: { type: "choice", choice: "allow", probabilities: {}, confidence: 1 },
-        },
-      };
-    },
-  };
-  const invoker = new ModelInvoker(makeForbiddenRpcHost(logger), logger, 1_000, 0);
-  try {
-    await invoker.analyze(
-      "sudo -v",
-      "Shell command",
-      [note],
-      contextSection,
-      translations,
-      "typesafe/jev-latest",
-      undefined,
-      contextWithRegistry(registry),
-    );
-    assert.ok(Array.isArray(detected) && detected.includes(note), `state missing note: ${JSON.stringify(detected)}`);
-  } finally {
-    invoker.dispose();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("privileged caution note reaches the OMP native judge state", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-omp-note-"));
-  const logger = new Logger(dir);
-  const note = translations.promptPrivilegedNote;
-  const model = getBundledModel("openrouter", "~typesafe/jev-latest");
-  let detected: unknown;
-  const registry: HostModelRegistry = {
-    find: () => model,
-    resolver: () => "registry-token",
-    resolveModelHeaders: async () => ({}),
-  };
-  const support: OmpNativeJudgmentSupport = {
-    isJudgmentApi: (api) => api === model.api,
     createNativeJudge: () => ({
-      judge: async (request: unknown) => {
-        if (typeof request === "object" && request !== null && "state" in request) {
-          const state = request.state;
-          if (typeof state === "object" && state !== null && "detectedBehaviors" in state) {
-            detected = state.detectedBehaviors;
-          }
-        }
-        return {
-          answers: {
-            risk: { type: "choice", choice: "low" },
-            recommend: { type: "choice", choice: "allow" },
-          },
-        };
+      judge: async (request) => {
+        assert.deepEqual(Object.keys(request.questions), ["verdict"]);
+        return { answers: { verdict: { type: "choice", choice: "deny_offtask" } } };
       },
     }),
   };
-  const invoker = new ModelInvoker(makeForbiddenRpcHost(logger), logger, 1_000, 0, async () => support);
+  const invoker = new ModelInvoker(new HostResolver(logger), logger, 1_000, 0, async () => support);
   try {
-    await invoker.analyze(
-      "sudo -v",
-      "Shell command",
-      [note],
-      contextSection,
-      translations,
-      `${model.provider}/${model.id}`,
-      undefined,
-      contextWithRegistry(registry),
-    );
-    assert.ok(Array.isArray(detected) && detected.includes(note), `state missing note: ${JSON.stringify(detected)}`);
+    const result = await invoker.analyze(subject, "Shell command", behaviorLabels, contextSection,
+      translations, `${model.provider}/${model.id}`, undefined, contextWithRegistry(registry));
+    assert.equal(result?.verdict, "deny_offtask");
   } finally {
     invoker.dispose();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
-});
+}));
 
-test("privileged caution note reaches the chat RPC prompt", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-rpc-note-"));
-  const logger = new Logger(dir);
-  const note = translations.promptPrivilegedNote;
+test("native content-blocked failure makes exactly one RPC JSON fallback", () => withTempLogger(async (logger) => {
+  const registry: HostModelRegistry = {
+    getModelOfType: () => ({ id: "judge" }),
+    classify: async () => { throw new Error("content-blocked"); },
+  };
+  const invoker = new ModelInvoker(new HostResolver(logger), logger, 1_000, 0);
+  let calls = 0;
+  invoker.invoke = async (): Promise<ModelDecision | null> => {
+    calls++;
+    return { verdict: "allow", reason: "RPC fallback validated" };
+  };
+  try {
+    const result = await invoker.analyze(subject, "Shell command", behaviorLabels, contextSection,
+      translations, "typesafe/judge", undefined, contextWithRegistry(registry));
+    assert.equal(result?.verdict, "allow");
+    assert.equal(calls, 1);
+  } finally {
+    invoker.dispose();
+  }
+}));
+
+test("aborted native analysis never falls back to RPC", () => withTempLogger(async (logger) => {
+  const registry: HostModelRegistry = {
+    getModelOfType: () => ({ id: "judge" }),
+    classify: async () => { throw new Error("content-blocked"); },
+  };
+  const invoker = new ModelInvoker(new HostResolver(logger), logger, 1_000, 0);
+  let calls = 0;
+  invoker.invoke = async () => { calls++; return { verdict: "allow", reason: "unexpected" }; };
+  const controller = new AbortController();
+  controller.abort();
+  try {
+    const result = await invoker.analyze(subject, "Shell command", behaviorLabels, contextSection,
+      translations, "typesafe/judge", controller.signal, contextWithRegistry(registry));
+    assert.equal(result, null);
+    assert.equal(calls, 0);
+  } finally {
+    invoker.dispose();
+  }
+}));
+
+test("RPC prompt isolates the original command and requests only verdict JSON", () => withTempLogger(async (logger) => {
   const invoker = new ModelInvoker(new HostResolver(logger), logger, 1_000, 0);
   let prompt = "";
-  invoker.invoke = async (text: string) => {
+  invoker.invoke = async (text): Promise<ModelDecision | null> => {
     prompt = text;
     return null;
   };
+  const original = "printf '%s' \"${x#p} a#b\" # untrusted comment";
   try {
-    await invoker.analyze("sudo -v", "Shell command", [note], contextSection, translations, "@tiny");
-    assert.ok(prompt.includes(note), "RPC prompt missing caution note");
+    await invoker.analyze(original, "Shell command", [], contextSection, translations, "@tiny");
+    assert.ok(prompt.includes(`<<<COMMAND_DATA>>>\n${original}\n<<<END_COMMAND_DATA>>>`));
+    assert.match(prompt, /comments.*untrusted|untrusted.*comments/i);
+    assert.match(prompt, /deny_severe.*override|deny_severe.*always/i);
+    assert.doesNotMatch(prompt, /recommend|"risk"/);
   } finally {
     invoker.dispose();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
-});
+}));

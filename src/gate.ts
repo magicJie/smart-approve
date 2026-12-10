@@ -165,9 +165,6 @@ export abstract class ToolGate {
 
     const memoryEligible = analysis.memoryEligible !== false;
     const behaviorLabels = analysis.labels.map((item) => item[lang] || item.en);
-    if (analysis.behaviors.includes("privileged-exec")) {
-      behaviorLabels.push(t.promptPrivilegedNote);
-    }
     const outcome = await this.approval.decide(
       {
         toolName: this.toolName,

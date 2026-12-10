@@ -5,7 +5,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { ExtensionCtx, AgentToolResult, HostToolInfo, RiskAnalysis } from "./types.ts";
+import type { ExtensionCtx, AgentToolResult, HostToolInfo, ModelDecision } from "./types.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -65,7 +65,7 @@ interface Harness {
 interface HarnessOptions {
   hasUI?: boolean;
   isAllowed?: boolean;
-  analyzeResult?: RiskAnalysis | null;
+  analyzeResult?: ModelDecision | null;
   analyzeThrows?: boolean;
   selectThrows?: boolean;
   confirmThrows?: boolean;
@@ -111,11 +111,11 @@ function makeHarness(
         format: () => "",
       },
       modelInvoker: {
-        analyze: async (): Promise<RiskAnalysis | null> => {
+        analyze: async (): Promise<ModelDecision | null> => {
           calls.analyze += 1;
           if (opts.analyzeThrows) throw new Error("model unavailable");
           return opts.analyzeResult === undefined
-            ? { risk: "low", recommend: "allow" }
+            ? { verdict: "allow", reason: "model allow" }
             : opts.analyzeResult;
         },
       },
@@ -407,7 +407,7 @@ test("bash: auto mode lets the model resolve confirmation-required commands", as
   // verdict=block: still asks the human; the model analysis is evidence.
   const blocked = makeHarness(
     { mode: "auto" },
-    { analyzeResult: { risk: "high", recommend: "allow" } },
+    { analyzeResult: { verdict: "deny_severe", reason: "model severe" } },
   );
   blocked.selectResult = "Allow once";
   const reviewed = await run(BashToolGate, blocked, { command });
@@ -419,7 +419,7 @@ test("bash: auto mode lets the model resolve confirmation-required commands", as
 
   const vetoed = makeHarness(
     { mode: "auto" },
-    { analyzeResult: { risk: "high", recommend: "deny" } },
+    { analyzeResult: { verdict: "deny_severe", reason: "model deny" } },
   );
   vetoed.confirmResult = false;
   const denied = await run(BashToolGate, vetoed, { command });
@@ -510,7 +510,7 @@ test("bash: every unattended marker blocks model vetoes without a dialog", async
     await withEnvironment(values, async () => {
       const h = makeHarness(
         { mode: "auto", autoInHeadless: true, autoOnBlock: "prompt" },
-        { analyzeResult: { risk: "low", recommend: "deny", summary: "model veto" } },
+        { analyzeResult: { verdict: "deny_offtask", reason: "model veto" } },
       );
       const r = await run(BashToolGate, h, { command: "git push -f origin feature" });
       assert.equal(r.isError, true);
@@ -603,7 +603,7 @@ test("bash: inline and privileged execution only offer Allow once", async () => 
 test("bash: autoOnBlock=prompt turns a model block into an uncached Allow once dialog", async () => {
   const h = makeHarness(
     { mode: "auto", autoOnBlock: "prompt" },
-    { analyzeResult: { risk: "low", recommend: "deny", summary: "routine command vetoed" } },
+    { analyzeResult: { verdict: "deny_offtask", reason: "routine command vetoed" } },
   );
   h.selectResult = "Allow once";
 
@@ -777,7 +777,7 @@ test("bash: auto mode AI allow delegates and notifies", async () => {
 });
 
 test("bash: auto mode AI block returns auto-blocked", async () => {
-  const h = makeHarness({ mode: "auto" }, { analyzeResult: { risk: "high", recommend: "allow" } });
+  const h = makeHarness({ mode: "auto" }, { analyzeResult: { verdict: "deny_severe", reason: "model severe" } });
   const r = await run(BashToolGate, h, { command: "git push -f" });
   assert.equal(r.isError, true);
   assert.deepEqual(r.details, { blocked: true, reason: "auto" });
@@ -834,7 +834,7 @@ test("bash: auto mode + no UI + autoInHeadless=true uses a valid verdict", async
 
   const blocked = makeHarness(
     { mode: "auto", autoInHeadless: true },
-    { hasUI: false, analyzeResult: { risk: "high", recommend: "allow" } },
+    { hasUI: false, analyzeResult: { verdict: "deny_severe", reason: "model severe" } },
   );
   const blockedResult = await run(BashToolGate, blocked, { command: "git push -f origin feature" });
   assert.equal(blockedResult.isError, true);
@@ -1123,7 +1123,7 @@ test("eval: auto mode sends object tool.write host-tool invocations to AI review
 
   const blocked = makeHarness(
     { mode: "auto" },
-    { analyzeResult: { risk: "high", recommend: "allow" } },
+    { analyzeResult: { verdict: "deny_severe", reason: "model severe" } },
   );
   const denied = await run(EvalToolGate, blocked, { language: "js", code });
   assert.equal(denied.isError, true);
@@ -1145,7 +1145,7 @@ test("eval: direct MCP calls are reviewed by the model in auto mode", async () =
 
   const blocked = makeHarness(
     { mode: "auto" },
-    { analyzeResult: { risk: "high", recommend: "allow" } },
+    { analyzeResult: { verdict: "deny_severe", reason: "model severe" } },
   );
   const denied = await run(EvalToolGate, blocked, { language: "js", code });
   assert.equal(denied.isError, true);
@@ -1325,7 +1325,7 @@ test("eval: direct protected write helper follows the auto-mode model verdict", 
   // protected write, and the dialog carries the model analysis.
   const blocked = makeHarness(
     { mode: "auto" },
-    { analyzeResult: { risk: "high", recommend: "deny" } },
+    { analyzeResult: { verdict: "deny_severe", reason: "model deny" } },
   );
   blocked.selectResult = blocked.deps.t.allowOnce;
   const reviewed = await run(EvalToolGate, blocked, { language: "js", code });
@@ -1336,7 +1336,7 @@ test("eval: direct protected write helper follows the auto-mode model verdict", 
 
   const vetoed = makeHarness(
     { mode: "auto" },
-    { analyzeResult: { risk: "high", recommend: "deny" } },
+    { analyzeResult: { verdict: "deny_severe", reason: "model deny" } },
   );
   const denied = await run(EvalToolGate, vetoed, { language: "js", code });
   assert.equal(denied.isError, true);
@@ -1421,7 +1421,7 @@ test("eval: computed write targets follow the auto-mode verdict matrix", async (
   // verdict=block: still asks the human — the model gets no automatic veto.
   const blocked = makeHarness(
     { mode: "auto" },
-    { analyzeResult: { risk: "high", recommend: "deny" } },
+    { analyzeResult: { verdict: "deny_severe", reason: "model deny" } },
   );
   blocked.selectResult = "Allow once";
   const reviewed = await run(EvalToolGate, blocked, { language: "js", code });
@@ -1811,27 +1811,6 @@ test("eval: system permission changes hard-block without model calls", async () 
   }
 });
 
-test("eval: privileged spawns carry the caution note to the model", async () => {
-  const h = makeHarness();
-  h.selectResult = h.deps.t.allowOnce;
-  const labelsSeen: string[][] = [];
-  const original = h.deps.modelInvoker.analyze;
-  h.deps.modelInvoker = {
-    analyze: async (...args: Parameters<typeof original>) => {
-      labelsSeen.push(args[2]);
-      h.calls.analyze += 1;
-      return { risk: "low", recommend: "allow" };
-    },
-  };
-  const r = await run(EvalToolGate, h, { language: "py", code: "!ssh host" });
-  assert.equal(r.content[0].text, "native-run");
-  assert.equal(labelsSeen.length, 1);
-  assert.ok(
-    labelsSeen[0].includes(h.deps.t.promptPrivilegedNote),
-    `caution note missing from ${JSON.stringify(labelsSeen[0])}`,
-  );
-});
-
 // ── REVIEW B8: headless effective mode under the migrated config ──────
 
 test("gate: one migrated config drives UI dialog, headless model, headless confirm reject", async () => {
@@ -1881,7 +1860,7 @@ test("a leading cd in the bash command is applied once, not twice", async () => 
 
     // Positive side: cd into a user dir stays reviewable → delegates.
     fs.mkdirSync(path.join(root, "sub"));
-    const h2 = makeHarness({}, { analyzeResult: { risk: "low", recommend: "allow" } });
+    const h2 = makeHarness({}, { analyzeResult: { verdict: "allow", reason: "model allow" } });
     h2.ctx.cwd = root;
     h2.selectResult = "Allow for this session";
     const r2 = await run(BashToolGate, h2, { command: "cd sub && chmod 777 f" });

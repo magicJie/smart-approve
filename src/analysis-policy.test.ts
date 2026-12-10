@@ -4,7 +4,6 @@ import {
   enqueueSerialized,
   extractAssistantText,
   shouldClearProcRef,
-  shouldRetryFresh,
   shouldSettleAgentEnd,
 } from "./analysis-policy.ts";
 
@@ -53,11 +52,4 @@ test("extractAssistantText falls back to deltas when messages carry no text", ()
 test("extractAssistantText returns empty when nothing has text", () => {
   assert.equal(extractAssistantText([], ""), "");
   assert.equal(extractAssistantText([{ role: "user", content: [] }], "  "), "");
-});
-
-test("shouldRetryFresh only when empty and not aborted", () => {
-  assert.equal(shouldRetryFresh(null, false), true);
-  assert.equal(shouldRetryFresh("", false), true);
-  assert.equal(shouldRetryFresh("ok", false), false);
-  assert.equal(shouldRetryFresh(null, true), false);
 });
