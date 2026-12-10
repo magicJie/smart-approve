@@ -29,18 +29,16 @@ test("Pi classifier adapter maps registered classifier answers", async () => {
       return {
         stopReason: "stop",
         answers: {
-          risk: { type: "choice", choice: "medium", probabilities: {}, confidence: 1 },
-          recommend: { type: "choice", choice: "allow", probabilities: {}, confidence: 1 },
+          verdict: { type: "choice", choice: "allow", probabilities: {}, confidence: 1 },
         },
       };
     },
   };
   const adapter = new PiClassifierDecisionAdapter(new NativeDecisionProtocol(), 1_000, silentLogger);
 
-  assert.deepEqual(
-    await adapter.tryAnalyze(registry, "typesafe/jev-latest", input, translations),
-    { matched: true, analysis: { risk: "medium", recommend: "allow" } },
-  );
+  const result = await adapter.tryAnalyze(registry, "typesafe/jev-latest", input, translations);
+  assert.equal(result.matched, true);
+  assert.equal(result.matched && result.analysis?.verdict, "allow");
 });
 
 test("Pi classifier errors do not produce an approval result", async () => {

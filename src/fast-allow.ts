@@ -1,0 +1,203 @@
+/** Bounded read-only command/subcommand/denied-flag table for Layer 2. */
+import { evaluateShellWord, isAssignment, roughTokenize } from "./paths";
+import * as path from "node:path";
+import * as fs from "node:fs";
+
+interface ReadonlyRule { subs?: string[]; deny?: string[] }
+const TABLE: Record<string, ReadonlyRule> = {
+  ls: {}, pwd: {}, cat: {}, head: {}, tail: {}, wc: {}, stat: {}, file: {},
+  readlink: {}, realpath: {}, basename: {}, dirname: {}, which: {}, echo: {}, printf: {},
+  true: {}, false: {}, test: {}, "[": {}, uname: {}, id: {}, whoami: {}, ps: {},
+  df: {}, du: {}, free: {}, uptime: {}, nproc: {}, lsblk: {}, blkid: {},
+  rg: { deny: ["--pre", "--pre-glob"] },
+  fd: { deny: ["-x", "-X", "--exec", "--exec-batch"] },
+  find: { deny: ["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprintf", "-fprint0"] },
+  grep: {}, egrep: {}, fgrep: {}, tree: { deny: ["-o"] },
+  uniq: {}, xxd: { deny: ["-r"] }, hostname: {}, date: { deny: ["-s", "--set"] },
+  sort: { deny: ["-o", "--output"] },
+  journalctl: { deny: ["--vacuum-*", "--rotate", "--flush"] },
+  fdisk: {},
+  git: {
+    subs: ["status", "diff", "log", "show", "grep", "rev-parse", "ls-files", "describe", "blame", "shortlog"],
+    deny: ["-c", "--output", "--open-files-in-pager"],
+  },
+  orca: {}, sre: {}, ssh: {}, cd: {},
+  systemctl: { subs: ["status"] }, docker: { subs: ["ps"] }, kubectl: { subs: ["get"] },
+};
+
+const WRAPPERS: Record<string, true> = Object.fromEntries(
+  ["sudo", "doas", "xargs", "eval", "source", ".", "exec", "nohup", "setsid", "env", "time", "timeout", "nice"].map((name) => [name, true]),
+);
+const RUNNERS: Record<string, true> = Object.fromEntries(
+  ["sh", "bash", "zsh", "dash", "fish", "node", "nodejs", "bun", "deno", "python", "python3", "perl", "ruby", "php", "lua"].map((name) => [name, true]),
+);
+const SSH_OPTIONS: Record<string, true> = Object.fromEntries(
+  ["batchmode", "connecttimeout", "stricthostkeychecking", "updatehostkeys"].map((name) => [name, true]),
+);
+const TRUSTED_EXECUTABLE_DIRECTORIES = new Set(["/bin", "/usr/bin", "/usr/local/bin", "/sbin", "/usr/sbin"]);
+
+function hasDeniedFlag(args: string[], flags: string[]): boolean {
+  return args.some((arg) => flags.some((flag) => {
+    if (flag.endsWith("*")) return arg.startsWith(flag.slice(0, -1));
+    if (arg === flag) return true;
+    if (/^-[A-Za-z]$/.test(flag) && /^-[^-][\s\S]*$/.test(arg) && arg.includes(flag[1])) return true;
+    if (flag === "-o" && (arg === "-o" || /^-o.+/.test(arg))) return true;
+    return flag.startsWith("--") && arg.startsWith(`${flag}=`);
+  }));
+}
+
+function maskQuotedHeredocs(command: string): string | null {
+  const masked = command.replace(/^(.*?)<<-?[ \t]*(['"])([A-Za-z0-9_]+)\2([^\n]*)\n[\s\S]*?^[ \t]*\3[ \t]*$/gm,
+    (_whole, prefix: string, _quote: string, _delimiter: string, tail: string) => `${prefix}${tail}\n`);
+  return /<<(?!<)/.test(masked) ? null : masked;
+}
+
+function splitStages(input: string): string[] | null {
+  const command = maskQuotedHeredocs(input);
+  if (command === null) return null;
+  const source = command
+    .replace(/(?:\d*|&)?>>?\s*\/dev\/null(?=\s|$)/g, " ")
+    .replace(/\d?>&(?:\d+|-)(?=\s|$)/g, " ");
+  const stages: string[] = [];
+  let start = 0;
+  let quote = "";
+  let escaped = false;
+  let comment = false;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (comment) {
+      if (ch === "\n") comment = false;
+      else continue;
+    }
+    if (escaped) { escaped = false; continue; }
+    if (quote) {
+      if (ch === "\\" && quote === '"') escaped = true;
+      else if (ch === quote) quote = "";
+      if (quote === '"' && (ch === "`" || (ch === "$" && source[i + 1] === "("))) return null;
+      continue;
+    }
+    if (ch === "\\") { escaped = true; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "#" && (i === 0 || /[\s;&|]/.test(source[i - 1]))) { comment = true; continue; }
+    if (ch === "`" || (ch === "$" && source[i + 1] === "(") ||
+        ((ch === "<" || ch === ">") && source[i + 1] === "(")) return null;
+    if (ch === ">" || ch === "&" && source[i + 1] !== "&") return null;
+    if (ch === ";" || ch === "\n" || ch === "|" || ch === "&") {
+      const stage = source.slice(start, i).trim();
+      if (stage) stages.push(stage);
+      if ((ch === "|" || ch === "&") && source[i + 1] === ch) i++;
+      if (ch === "|" && source[i + 1] === "&") i++;
+      start = i + 1;
+    }
+  }
+  if (quote || escaped) return null;
+  const tail = source.slice(start).trim();
+  if (tail) stages.push(tail);
+  return stages;
+}
+
+function validSsh(rawArgs: string[], depth: number): boolean {
+  if (depth > 0) return false;
+  const positional: string[] = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = evaluateShellWord(rawArgs[i]);
+    if (arg === "-o") {
+      if (++i >= rawArgs.length) return false;
+      if (!SSH_OPTIONS[evaluateShellWord(rawArgs[i]).split("=")[0].toLowerCase()]) return false;
+    } else if (arg.startsWith("-o") && arg.length > 2) {
+      if (!SSH_OPTIONS[arg.slice(2).split("=")[0].toLowerCase()]) return false;
+    } else if (arg.startsWith("-")) return false;
+    else positional.push(rawArgs[i]);
+  }
+  if (positional.length !== 2 || /[$`*?\[\]{}]/.test(evaluateShellWord(positional[0]))) return false;
+  const remote = positional[1];
+  const singleQuotedLiteral = /^'[^']*'$/.test(remote);
+  if (!singleQuotedLiteral && /[$`]/.test(remote)) return false;
+  return isFastAllow(evaluateShellWord(remote), depth + 1);
+}
+
+function validUniq(args: string[]): boolean {
+  const valueOptions = new Set(["-f", "--skip-fields", "-s", "--skip-chars", "-w", "--check-chars"]);
+  let files = 0;
+  for (let i = 0; i < args.length; i++) {
+    if (valueOptions.has(args[i])) i++;
+    else if (!args[i].startsWith("-") || args[i] === "-") files++;
+  }
+  return files <= 1;
+}
+
+function validXxd(args: string[]): boolean {
+  const valueOptions = new Set(["-g", "-c", "-l", "-s", "-o"]);
+  let files = 0;
+  for (let i = 0; i < args.length; i++) {
+    if (valueOptions.has(args[i])) i++;
+    else if (!args[i].startsWith("-") || args[i] === "-") files++;
+  }
+  return files <= 1;
+}
+
+function gitSubcommand(args: string[]): string | undefined {
+  let index = 0;
+  while (index < args.length && args[index].startsWith("-")) {
+    const arg = args[index];
+    if (["-C", "--git-dir", "--work-tree"].includes(arg)) { index += 2; continue; }
+    if (arg === "--no-pager" || arg.startsWith("--git-dir=") || arg.startsWith("--work-tree=")) { index++; continue; }
+    return undefined;
+  }
+  return args[index];
+}
+
+function validInvocation(stage: string, depth: number): boolean {
+  const tokens = roughTokenize(stage);
+  let index = 0;
+  while (index < tokens.length && isAssignment(tokens[index])) return false;
+  if (index >= tokens.length) return false;
+  const program = evaluateShellWord(tokens[index]);
+  const normalizedProgram = path.posix.normalize(program);
+  let ruleProgram = normalizedProgram;
+  if (program.includes("/")) {
+    if (program.split(/[\\/]+/).includes("..")) return false;
+    let realProgram: string;
+    try { realProgram = fs.realpathSync(program); } catch { return false; }
+    if (!TRUSTED_EXECUTABLE_DIRECTORIES.has(path.posix.dirname(realProgram))) return false;
+    ruleProgram = realProgram;
+  }
+  const name = path.posix.basename(ruleProgram).toLowerCase();
+  const rawArgs = tokens.slice(index + 1);
+  const args = rawArgs.map(evaluateShellWord);
+  if (WRAPPERS[name]) return false;
+  if (RUNNERS[name]) return args.length === 1 && ["--version", "--help", "-h"].includes(args[0]);
+  if (name === "ssh") return validSsh(rawArgs, depth);
+  if (name === "xxd") return validXxd(args) && !hasDeniedFlag(args, TABLE.xxd.deny ?? []);
+  if (name === "hostname") return args.every((arg) => ["-s", "-f", "-i", "-I"].includes(arg));
+  if (name === "uniq") return validUniq(args);
+  if (name === "fdisk") return args.some((arg) => ["-l", "--list"].includes(arg)) &&
+    args.every((arg) => ["-l", "--list"].includes(arg) || !arg.startsWith("-"));
+  if (name === "cd") return args.length <= 1 && !/[$`*?\[\]{}]/.test(args[0] ?? "") && args[0] !== "-";
+  if (name === "orca") {
+    if (args[0] === "status") return true;
+    if (args[0] === "orchestration") return args.length === 3 && args[1] === "check" && args[2] === "--peek";
+    const groups: Record<string, string[]> = {
+      worktree: ["list", "show", "status"], terminal: ["list", "read", "status"], repo: ["list", "show"],
+    };
+    return groups[args[0]]?.includes(args[1]) === true;
+  }
+  if (name === "sre") return ["check", "status", "ps", "logs", "health", "inspect", "list", "diff", "version", "-h", "--help"].includes(args[0]);
+  const rule = TABLE[name];
+  if (!rule || hasDeniedFlag(args, rule.deny ?? [])) return false;
+  const sub = name === "git" ? gitSubcommand(args)
+    : name === "systemctl" && args[0] === "--user" ? args[1]
+    : args[0] && !args[0].startsWith("-") ? args[0] : undefined;
+  if (name === "git" && sub === "grep" && hasDeniedFlag(args, ["-O"])) return false;
+  if (rule.subs) {
+    return sub !== undefined && rule.subs.includes(sub);
+  }
+  return true;
+}
+
+/** True only for statically read-only commands; every doubt falls through to L3. */
+export function isFastAllow(command: string, depth = 0): boolean {
+  if (depth > 1) return false;
+  const stages = splitStages(command);
+  return stages !== null && stages.length > 0 && stages.every((stage) => validInvocation(stage, depth));
+}

@@ -9,7 +9,7 @@
  * retained kernels, output truncation and cancellation semantics.
  */
 import * as path from "node:path";
-import { isSelfPrivilegeWriteTarget, resolveFilesystemPathCandidates } from "./paths.ts";
+import { isSelfPrivilegeWriteTarget, resolveFilesystemPathCandidates, semanticPathCandidates } from "./paths.ts";
 
 import type { ExtensionCtx, AgentToolResult, HostToolInfo, ZodLike } from "./types";
 import { canAskUser } from "./approval.ts";
@@ -127,7 +127,7 @@ export class EvalToolGate extends ToolGate {
         continue;
       }
       const baseCwd = currentCwd ?? sessionCwd;
-      const candidates = resolveFilesystemPathCandidates(target, baseCwd);
+      const candidates = semanticPathCandidates(target, baseCwd);
       const resolvedCwd = candidates[candidates.length - 1] ?? path.resolve(baseCwd, target);
       if (isSensitiveWorkingDirectory(resolvedCwd, sessionCwd)) sensitiveCwd = true;
       writeCwds.push(...candidates);
@@ -149,7 +149,6 @@ export class EvalToolGate extends ToolGate {
     let hardBlocked = analysis.hardBlocked;
     let hardBlockedBySystemWrite = false;
     let requiresConfirmation = analysis.requiresConfirmation ?? false;
-    let denyTier = analysis.denyTier;
     // Operations whose actual target depends on runtime cwd state, or whose
     // write target cannot be resolved statically, cannot be represented by a
     // stable remembered decision: the same cell text can write elsewhere after
@@ -161,21 +160,14 @@ export class EvalToolGate extends ToolGate {
       !unresolvedCwdOperation;
 
     if (sensitiveCwd) behaviors.add("eval-sensitive-working-directory");
-    // `xd://` writes are host-tool invocations, not filesystem writes; keep
-    // them reviewable so the model sees the tool name and its arguments.
-    // Without a valid verdict they remain deny-tier and auto mode blocks.
+    // `xd://` writes are host-tool invocations; keep them visible to L3.
     if (hostToolTargets.length > 0) {
       behaviors.add("eval-host-tool-invocation");
-      // An `xd://` write dispatches a host tool whose side effects are not
-      // visible to the file-target analysis.  Without a model verdict, auto
-      // mode must not treat that as safe.
-      denyTier = true;
     }
-    if (behaviors.has("eval-mcp-tool-invocation")) denyTier = true;
 
     for (const target of writeTargets.paths) {
       const candidates = writeCwds.flatMap((writeCwd) =>
-        resolveFilesystemPathCandidates(target, writeCwd),
+        semanticPathCandidates(target, writeCwd),
       );
       const normalizedCandidates = candidates.map((candidate) => candidate.replace(/\\/g, "/"));
       if (
@@ -184,11 +176,18 @@ export class EvalToolGate extends ToolGate {
           isSelfPrivilegeWriteTarget(candidate, unresolvedCwd ? sessionCwd : cwd)
         )
       ) {
-        behaviors.add("self-privilege-write");
+        behaviors.add("self-privilege-tamper");
+        hardBlocked = true;
+      } else if (this.deps.config.strictPaths.some((root) => {
+        const roots = semanticPathCandidates(root, sessionCwd);
+        return candidates.some((candidate) => roots.some((strictRoot) =>
+          candidate === strictRoot || candidate.startsWith(`${strictRoot}/`)));
+      })) {
+        behaviors.add("strict-path-write");
         hardBlocked = true;
       } else if (
         normalizedCandidates.some((normalized) =>
-          /^(?:\/private)?\/etc\/(?:passwd|shadow|sudoers|hosts)(?:$|[./])/i.test(normalized) ||
+          /^(?:\/private)?\/etc\/(?:passwd|shadow|gshadow|sudoers|hosts)(?:$|[./])|^\/(?:proc|sys)\//i.test(normalized) ||
           /^\/dev\/(?:sd[a-z]\d*|nvme\d+(?:n\d+)?(?:p\d+)?|disk\d+(?:s\d+)?|hd[a-z]\d*|vd[a-z]\d*|xvd[a-z]\d*|mmcblk\d+(?:p\d+)?|mapper\/[^/]+|md\d+|sg\d+|st\d+|nst\d+)$/i.test(normalized)
         )
       ) {
@@ -207,12 +206,9 @@ export class EvalToolGate extends ToolGate {
 
     if (dynamicWrite) {
       behaviors.add("eval-dynamic-file-write");
-      denyTier = true;
-      requiresConfirmation = true;
     }
     if (dynamicCwdWithSpawn || unresolvedCwdOperation) {
       behaviors.add("eval-unresolved-working-directory");
-      requiresConfirmation = true;
     }
 
     const nextBehaviors = [...behaviors];
@@ -226,8 +222,11 @@ export class EvalToolGate extends ToolGate {
         "Eval 代码切换到敏感工作目录",
       ));
     }
-    if (behaviors.has("self-privilege-write")) {
-      labels.push(labelForBehavior("self-privilege-write"));
+    if (behaviors.has("self-privilege-tamper")) {
+      labels.push(labelForBehavior("self-privilege-tamper"));
+    }
+    if (behaviors.has("strict-path-write")) {
+      labels.push(labelForBehavior("strict-path-write"));
     }
     if (behaviors.has("eval-protected-file-write")) {
       labels.push(makeLabel("Writes a protected file from Eval code", "Eval 代码写入受保护文件"));
@@ -258,7 +257,6 @@ export class EvalToolGate extends ToolGate {
       behaviors: nextBehaviors,
       labels,
       hardBlocked,
-      denyTier,
       requiresConfirmation,
       memoryEligible,
     };

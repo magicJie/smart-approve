@@ -9,7 +9,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { ConfigStore } from "./config.ts";
-import { analyzeCommand, configureAutoAllow } from "./behaviors.ts";
 import { ModeManager, type CoverageSummary } from "./mode-manager.ts";
 import type { LoggerLike } from "./logger.ts";
 
@@ -27,7 +26,7 @@ function makeManager(
   return { store, manager: new ModeManager(store, silentLogger, coverage) };
 }
 
-test("default mode is interactive; toggle switches to auto and persists", () => {
+test("default mode is interactive; toggle is session-local by default", () => {
   const dir = tempDir();
   const { store, manager } = makeManager(dir);
   assert.equal(store.config.mode, "interactive");
@@ -35,9 +34,7 @@ test("default mode is interactive; toggle switches to auto and persists", () => 
   const next = manager.toggle();
   assert.equal(next, "auto");
   assert.equal(store.config.mode, "auto");
-
-  const onDisk = JSON.parse(fs.readFileSync(path.join(dir, "smart-approve.json"), "utf-8"));
-  assert.equal(onDisk.mode, "auto");
+  assert.equal(fs.existsSync(path.join(dir, "smart-approve.json")), false);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -51,7 +48,7 @@ test("persist preserves other user-authored keys", () => {
   const { store, manager } = makeManager(dir);
 
   assert.equal(store.config.llmAnalysis, false);
-  manager.set("auto");
+  manager.set("auto", true);
 
   const onDisk = JSON.parse(fs.readFileSync(path.join(dir, "smart-approve.json"), "utf-8"));
   assert.equal(onDisk.mode, "auto");
@@ -77,8 +74,8 @@ test("status reports enabled protection surfaces without legacy Hub coverage", (
   assert.match(status, /mode: interactive/);
   assert.match(status, /coverage: bash=true eval=false proc-input=false protected-paths=direct-tools/);
   assert.match(status, /eval-scope: current cell only/);
-  assert.match(status, /autoFallback: regex \(legacy key/);
-  assert.match(status, /autoInHeadless: false \(valid model verdicts only/);
+  assert.match(status, /autoFallback: regex \(legacy ignored key/);
+  assert.match(status, /autoInHeadless: false/);
   assert.doesNotMatch(status, /hub=/i);
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -144,7 +141,7 @@ test("autoOnBlock defaults to block and prompt is parsed and persisted", () => {
   }
 });
 
-test("autoAllowBehaviors parses string arrays and applies to the analyzer", () => {
+test("autoAllowBehaviors parses as a legacy ignored key", () => {
   const dir = tempDir();
   fs.writeFileSync(
     path.join(dir, "smart-approve.json"),
@@ -154,10 +151,7 @@ test("autoAllowBehaviors parses string arrays and applies to the analyzer", () =
   try {
     const store = new ConfigStore(silentLogger, dir);
     assert.deepEqual(store.config.autoAllowBehaviors, ["git-rebase", "git-commit-amend"]);
-    assert.deepEqual(analyzeCommand("git rebase main").behaviors, []);
-    assert.deepEqual(analyzeCommand("git reset --hard HEAD~1").behaviors, ["git-hard-reset"]);
   } finally {
-    configureAutoAllow([]);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

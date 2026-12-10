@@ -24,6 +24,9 @@ export const DEFAULT_PROTECTED_PATHS: string[] = [
   "**/.config/gh/hosts.yml",
   "**/.config/gcloud/**",
   "**/.git-credentials",
+  "**/.git/config",
+  "**/.git/hooks/**",
+  "**/.git/hooks/*",
   "**/.netrc",
   "**/.npmrc",
   "**/.pypirc",
@@ -161,7 +164,7 @@ function compileArgGlob(arg: string): RegExp | null {
 }
 
 /** Quote- and escape-aware segment split for negation scoping. */
-function splitCommandSegments(value: string): string[] {
+export function splitCommandSegments(value: string): string[] {
   const result: string[] = [];
   let start = 0;
   let quote: string | undefined;
@@ -440,16 +443,24 @@ export function isSelfPrivilegeWriteTarget(
 ): boolean {
   if (!target) return false;
   const orcaRoots = semanticPathCandidates(path.join(home, ".orca"), home);
+  const pluginRoots = [".omp/plugins", ".pi/plugins"].flatMap((entry) =>
+    semanticPathCandidates(path.join(home, entry), home));
+  const profileRoots = [".omp/profiles", ".pi/profiles"].flatMap((entry) =>
+    semanticPathCandidates(path.join(home, entry), home));
   return semanticPathCandidates(target, baseCwd).some((candidate) => {
     const basename = path.basename(candidate).toLowerCase();
     if (
-      basename === "smart-approve.json" ||
-      basename === "smart-approve-allow.json" ||
-      basename === "tg-approval-deliver.py" ||
-      basename === "tg-approval-lookup.py" ||
+      (basename.startsWith("smart-approve") && basename.endsWith(".json")) ||
+      (basename.startsWith("tg-approval-") && basename.endsWith(".py")) ||
       basename.includes("approval-ledger")
     ) return true;
-    return orcaRoots.some((root) => isWithinDirectory(candidate, root));
+    if ([...orcaRoots, ...pluginRoots].some((root) => isWithinDirectory(candidate, root))) return true;
+    return profileRoots.some((root) => {
+      const relative = path.relative(root, candidate);
+      const parts = relative.split(path.sep);
+      return parts.length === 3 && parts[1] === "agent" &&
+        parts[2].startsWith("smart-approve") && parts[2].endsWith(".json");
+    });
   });
 }
 

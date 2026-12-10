@@ -9,7 +9,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { configureAutoAllow } from "./behaviors";
 import type { LoggerLike } from "./logger";
 import { DEFAULT_PROTECTED_PATHS } from "./paths";
 
@@ -17,6 +16,7 @@ export type ApprovalMode = "interactive" | "auto";
 export type AutoFallback = "regex" | "block";
 export type AutoBlockRisk = "high" | "medium";
 export type AutoOnBlock = "prompt" | "block";
+export type InteractiveOnBlock = "prompt" | "block";
 
 export interface SmartApproveConfig {
   enabled: boolean;
@@ -27,6 +27,8 @@ export interface SmartApproveConfig {
   /** Auto mode: model blocks and no-verdict deny tiers may ask an attended
    *  user ("prompt") or retain the legacy structured block ("block"). */
   autoOnBlock: AutoOnBlock;
+  /** Interactive mode: L3 operations prompt or return a structured block. */
+  interactiveOnBlock: InteractiveOnBlock;
   /** Auto mode: legacy compatibility key for LLM-chain failure behavior.
    *  The unified approval flow no longer auto-allows operations without a
    *  usable verdict: a UI session asks the user, and a headless session
@@ -62,13 +64,18 @@ export interface SmartApproveConfig {
   /** Behavior ids removed from detection results so commands that only
    *  match these routine operations pass without dialog or LLM review. */
   autoAllowBehaviors: string[];
+  /** Directory trees whose confirmed write targets always hard-block. */
+  strictPaths: string[];
 }
+
+let legacyKeysLogged = false;
 
 const DEFAULT_CONFIG: SmartApproveConfig = {
   enabled: true,
   mode: "interactive",
   autoBlockRisk: "high",
   autoOnBlock: "block",
+  interactiveOnBlock: "prompt",
   autoFallback: "regex",
   autoInHeadless: false,
   coverage: { eval: true },
@@ -76,10 +83,11 @@ const DEFAULT_CONFIG: SmartApproveConfig = {
   llmAnalysis: true,
   rememberDecisions: true,
   contextMaxChars: 3000,
-  analysisTimeoutMs: 30_000,
+  analysisTimeoutMs: 10_000,
   rpcIdleTimeoutMs: 600_000,
   model: "@tiny",
   autoAllowBehaviors: [],
+  strictPaths: [],
 };
 
 /** Deep-merge user config over defaults (arrays replaced, not concatenated). */
@@ -91,11 +99,19 @@ function mergeConfig(user: unknown): SmartApproveConfig {
       ? u.coverage as Record<string, unknown>
       : {}
   );
+  const envMode = process.env.SMART_APPROVE_MODE;
   return {
     enabled: typeof u.enabled === "boolean" ? u.enabled : DEFAULT_CONFIG.enabled,
-    mode: u.mode === "auto" ? "auto" : DEFAULT_CONFIG.mode,
+    mode: envMode === "auto" || envMode === "interactive"
+      ? envMode
+      : u.mode === "auto" ? "auto" : DEFAULT_CONFIG.mode,
     autoBlockRisk: u.autoBlockRisk === "medium" ? "medium" : DEFAULT_CONFIG.autoBlockRisk,
-    autoOnBlock: u.autoOnBlock === "prompt" ? "prompt" : DEFAULT_CONFIG.autoOnBlock,
+    autoOnBlock: u.autoOnBlock === "prompt" || u.autoOnBlock === "block"
+      ? u.autoOnBlock
+      : DEFAULT_CONFIG.autoOnBlock,
+    interactiveOnBlock: u.interactiveOnBlock === "block" || u.interactiveOnBlock === "prompt"
+      ? u.interactiveOnBlock
+      : DEFAULT_CONFIG.interactiveOnBlock,
     autoFallback: u.autoFallback === "block" ? "block" : DEFAULT_CONFIG.autoFallback,
     autoInHeadless: typeof u.autoInHeadless === "boolean"
       ? u.autoInHeadless
@@ -117,6 +133,9 @@ function mergeConfig(user: unknown): SmartApproveConfig {
     autoAllowBehaviors: Array.isArray(u.autoAllowBehaviors)
       ? u.autoAllowBehaviors.filter((x): x is string => typeof x === "string")
       : DEFAULT_CONFIG.autoAllowBehaviors,
+    strictPaths: Array.isArray(u.strictPaths)
+      ? u.strictPaths.filter((x): x is string => typeof x === "string")
+      : DEFAULT_CONFIG.strictPaths,
   };
 }
 
@@ -132,7 +151,7 @@ export function getConfigDir(): string {
 
 /** Keys that may be changed at runtime (written back to disk on persist). */
 const PERSISTABLE_KEYS: readonly (keyof SmartApproveConfig)[] = [
-  "mode", "autoBlockRisk", "autoOnBlock", "autoFallback", "autoInHeadless", "coverage",
+  "mode", "autoBlockRisk", "autoOnBlock", "interactiveOnBlock", "autoFallback", "autoInHeadless", "coverage",
 ];
 
 /**
@@ -163,9 +182,7 @@ export class ConfigStore {
   }
 
   private load(): SmartApproveConfig {
-    const config = this.loadMerged();
-    configureAutoAllow(config.autoAllowBehaviors);
-    return config;
+    return this.loadMerged();
   }
 
   private loadMerged(): SmartApproveConfig {
@@ -177,6 +194,10 @@ export class ConfigStore {
           for (const key of Object.keys(parsed as Record<string, unknown>)) {
             this.configuredKeys.add(key);
           }
+          if (!legacyKeysLogged && ["autoBlockRisk", "autoAllowBehaviors", "autoFallback"].some((key) => this.configuredKeys.has(key))) {
+            legacyKeysLogged = true;
+            this.logger?.log("config deprecated keys ignored: autoBlockRisk, autoAllowBehaviors, autoFallback");
+          }
         }
         const merged = mergeConfig(parsed);
         this.logger?.log(`config loaded: ${this.configPath}`);
@@ -185,7 +206,7 @@ export class ConfigStore {
     } catch (e) {
       this.logger?.log(`config load failed, using defaults: ${e instanceof Error ? e.message : String(e)}`);
     }
-    return { ...DEFAULT_CONFIG };
+    return mergeConfig({});
   }
 
   /** Apply a partial change to the in-memory config (immediate effect).

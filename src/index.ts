@@ -29,7 +29,7 @@ import { ModeManager, type CoverageSummary } from "./mode-manager";
 import { BashToolGate, UNRESOLVED_CWD, collectCdTargets, isUnresolvedCwd } from "./bash-tool";
 import { EvalToolGate } from "./eval-tool";
 import { extractEvalWriteTargets } from "./eval-analyzer";
-import { ApprovalFlow } from "./approval";
+import { ApprovalFlow, clearApprovalSession } from "./approval";
 import {
   applyProcServiceMode,
   forgetProcService,
@@ -45,10 +45,13 @@ import {
 
 function toolCallBlockReason(result: AgentToolResult): string {
   const text = result.content[0]?.text || "Blocked by Smart Approve";
-  return result.details && typeof result.details === "object" &&
-    "code" in result.details && result.details.code === "NEEDS_APPROVAL"
-    ? `[NEEDS_APPROVAL] ${text}`
-    : text;
+  const details = result.details;
+  const code = details && typeof details === "object" && "code" in details && typeof details.code === "string"
+    ? details.code
+    : undefined;
+  return code && ["HARD_BLOCK", "REWRITE", "DENY", "NEEDS_APPROVAL"].includes(code)
+    ? `[${code}] ${text}`
+    : `[DENY] ${text}`;
 }
 
 function findNativeTool(tools: HostToolInfo[] | undefined, name: string): HostToolInfo | undefined {
@@ -369,6 +372,7 @@ class SmartApprove {
       // host lifetime because they remain publicly routable.
       forgetSessionServices(sessionIdOf(ctx) ?? this.hostSessionId);
       this.hostSessionId = undefined;
+      clearApprovalSession(ctx);
       this.modelInvoker.dispose();
     });
   }
@@ -455,8 +459,14 @@ class SmartApprove {
       (target) => !/^(?:proc|xd|agent|out):\/\//i.test(target),
     );
     const selfPrivilegePaths = targets.filter((target) => isSelfPrivilegeWriteTarget(target, cwd));
+    const strictPaths = targets.filter((target) => this.configStore.config.strictPaths.some((root) => {
+      const roots = semanticPathCandidates(root, cwd);
+      return semanticPathCandidates(target, cwd).some((candidate) =>
+        roots.some((strictRoot) => candidate === strictRoot || candidate.startsWith(`${strictRoot}/`)));
+    }));
     const hardBlockedPaths = [...new Set([
       ...selfPrivilegePaths,
+      ...strictPaths,
       ...targets.filter((target) => isHardBlockedFileTarget(target, cwd)),
     ])];
     if (hardBlockedPaths.length > 0) {
@@ -471,7 +481,7 @@ class SmartApprove {
           );
       return {
         block: true,
-        reason: `Blocked: ${label[this.lang]}\n${this.t.decisionSourceHardBlock}\n${this.t.filePath}: ${hardBlockedPaths.join("\n")}`,
+        reason: `[HARD_BLOCK] ${label[this.lang]}\n${this.t.decisionSourceHardBlock}\n${this.t.filePath}: ${hardBlockedPaths.join("\n")}`,
       };
     }
     const protectedPaths = targets.filter((target) => this.pathMatcher.isProtected(target, cwd));

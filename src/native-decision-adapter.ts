@@ -1,5 +1,5 @@
 import type { LoggerLike } from "./logger";
-import type { RiskAnalysis } from "./types";
+import type { ModelDecision } from "./types";
 import type { NativeDecisionProtocol } from "./native-decision-protocol";
 
 export interface QualifiedModelSelector {
@@ -9,7 +9,7 @@ export interface QualifiedModelSelector {
 
 export type NativeDecisionAttempt =
   | { matched: false }
-  | { matched: true; analysis: RiskAnalysis | null };
+  | { matched: true; analysis: ModelDecision | null };
 
 /** Shared host-neutral selector parsing and cancellation/deadline lifecycle. */
 export class NativeDecisionAdapter {
@@ -31,9 +31,11 @@ export class NativeDecisionAdapter {
   protected async runWithDeadline<T>(
     signal: AbortSignal | undefined,
     run: (signal: AbortSignal) => Promise<T>,
+    deadline?: number,
   ): Promise<T | null> {
     const controller = new AbortController();
     const cancellation = Promise.withResolvers<null>();
+    const timeoutMs = deadline === undefined ? this.timeoutMs : Math.max(0, deadline - Date.now());
     const abort = (): void => {
       if (controller.signal.aborted) return;
       controller.abort();
@@ -42,9 +44,10 @@ export class NativeDecisionAdapter {
     const onParentAbort = (): void => abort();
     if (signal?.aborted) abort();
     else signal?.addEventListener("abort", onParentAbort, { once: true });
-    const timer = this.timeoutMs > 0 && !controller.signal.aborted
-      ? setTimeout(abort, this.timeoutMs)
+    const timer = timeoutMs > 0 && !controller.signal.aborted
+      ? setTimeout(abort, timeoutMs)
       : undefined;
+    if (deadline !== undefined && timeoutMs === 0) abort();
 
     try {
       if (controller.signal.aborted) return null;

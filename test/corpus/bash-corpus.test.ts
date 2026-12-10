@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   analyzeBashOperation,
-  commandFileTargets,
+  extractSimpleFileTargets,
 } from "../../src/behaviors.ts";
 
 /**
@@ -79,7 +79,7 @@ function runBash(script: string, files: Record<string, string> = {}): CorpusTrut
 
 /** Absolute paths of every file target the plugin reports. */
 function resolvedTargets(script: string, cwd: string): string[] {
-  return commandFileTargets(script, cwd).targets.map((t) =>
+  return extractSimpleFileTargets(script, cwd).targets.map((t) =>
     path.resolve(t.cwd, t.value),
   );
 }
@@ -96,7 +96,7 @@ test("corpus R15-U1a: apostrophe in quoted body leaves later filename literal", 
   const script = `cat <<'EOF'\n'ts\nEOF\ncat '${oddName}'\n`;
   const truth = runBash(script, { [oddName]: "MARK_literal\n" });
   assert.ok(truth.read("literal"), `bash reads the literal name; stdout=${truth.stdout}`);
-  const r = commandFileTargets(script, "/tmp");
+  const r = extractSimpleFileTargets(script, "/tmp");
   assert.ok(r.targets.some((t) => t.value === oddName), "plugin keeps \\ and newline in the operand");
   assert.equal(r.undeterminable, false);
 });
@@ -108,7 +108,7 @@ test("corpus R15-U1b: trailing backslash in quoted body still closes the heredoc
   assert.equal(truth.unterminated(), false);
   const targets = resolvedTargets(script, "/tmp");
   assert.ok(targets.includes("/tmp/note"), `note registered: ${targets}`);
-  assert.equal(commandFileTargets(script, "/tmp").undeterminable, false);
+  assert.equal(extractSimpleFileTargets(script, "/tmp").undeterminable, false);
   const analysis = analyzeBashOperation(script, "/tmp", "/tmp");
   assert.equal(analysis.requiresConfirmation ?? false, false, "closed body needs no confirmation");
 });
@@ -118,7 +118,7 @@ test("corpus R15-U1c: inch mark in body and comment-backslash do not swallow the
   const truth = runBash(script, { note: "MARK_note\n" });
   assert.ok(truth.read("note"), "bash ends the comment at the newline and reads note");
   assert.ok(resolvedTargets(script, "/tmp").includes("/tmp/note"));
-  assert.equal(commandFileTargets(script, "/tmp").undeterminable, false);
+  assert.equal(extractSimpleFileTargets(script, "/tmp").undeterminable, false);
 });
 
 // ── R16-K1 · continued declaration lines join operands before the body ──────
@@ -132,7 +132,7 @@ test("corpus R16-K1a: continued declaration operand is a cat argument, not body"
   for (const script of [single, cont]) {
     const targets = resolvedTargets(script, "/tmp");
     assert.ok(targets.includes("/tmp/note"), `note in ${targets}`);
-    assert.equal(commandFileTargets(script, "/tmp").undeterminable, false);
+    assert.equal(extractSimpleFileTargets(script, "/tmp").undeterminable, false);
   }
 });
 
@@ -140,7 +140,7 @@ test("corpus R16-K1b: continued operand binds to the cd'ed directory", () => {
   const script = "cd sub\ncat <<EOF \\\nnote\nbody\nEOF\n";
   const truth = runBash(script, { "sub/note": "MARK_subnote\n" });
   assert.ok(truth.read("subnote"), "bash reads sub/note");
-  const r = commandFileTargets(script, "/tmp");
+  const r = extractSimpleFileTargets(script, "/tmp");
   assert.ok(r.targets.some((t) => t.value === "note" && t.cwd === path.resolve("/tmp", "sub")),
     `sub/note: ${JSON.stringify(r.targets)}`);
   assert.equal(r.undeterminable, false);
@@ -156,7 +156,7 @@ test("corpus R16-K2: unquoted body joins continuations before the delimiter chec
   assert.ok(truth.stdout.includes("abcEOF"), `joined line is body: ${truth.stdout}`);
   assert.ok(truth.stdout.includes("cat note"), "the would-be command stays data");
   assert.equal(truth.read("note"), false, "bash never executes the inner cat");
-  const r = commandFileTargets(script, "/tmp");
+  const r = extractSimpleFileTargets(script, "/tmp");
   assert.deepEqual(r.targets, [], "note is body data, not a file target");
   assert.equal(r.undeterminable, false, "body is closed by the real delimiter");
 });
@@ -169,7 +169,7 @@ test("corpus R17-M1a: backslash-line + delimiter closes the heredoc exactly", ()
   assert.equal(truth.unterminated(), false);
   const targets = resolvedTargets(script, "/tmp");
   assert.ok(targets.includes("/tmp/note"), `note in ${targets}`);
-  assert.equal(commandFileTargets(script, "/tmp").undeterminable, false);
+  assert.equal(extractSimpleFileTargets(script, "/tmp").undeterminable, false);
 });
 
 test("corpus R17-M1b: even backslashes do not join; the next delimiter closes", () => {
@@ -179,7 +179,7 @@ test("corpus R17-M1b: even backslashes do not join; the next delimiter closes", 
   assert.equal(truth.unterminated(), false);
   const targets = resolvedTargets(script, "/tmp");
   assert.ok(targets.includes("/tmp/note"));
-  assert.equal(commandFileTargets(script, "/tmp").undeterminable, false);
+  assert.equal(extractSimpleFileTargets(script, "/tmp").undeterminable, false);
 });
 
 test("corpus R17-M1c: quoted bodies never join — delimiter closes at once", () => {
@@ -189,7 +189,7 @@ test("corpus R17-M1c: quoted bodies never join — delimiter closes at once", ()
   assert.equal(truth.unterminated(), false);
   const targets = resolvedTargets(script, "/tmp");
   assert.ok(targets.includes("/tmp/note"));
-  assert.equal(commandFileTargets(script, "/tmp").undeterminable, false);
+  assert.equal(extractSimpleFileTargets(script, "/tmp").undeterminable, false);
 });
 
 // ── R18-P1 · continuation-open body line at EOF still feeds analysis ────────
@@ -200,28 +200,28 @@ test("corpus R18-P1a: unterminated trailing continuation still executes the subs
     const truth = runBash(script, { note: "MARK_note\n" });
     assert.ok(truth.read("note"), `bash reads note even unterminated (${JSON.stringify(tail)})`);
     assert.equal(truth.unterminated(), true, "bash warns about the missing delimiter");
-    const r = commandFileTargets(script, "/tmp");
+    const r = extractSimpleFileTargets(script, "/tmp");
     assert.ok(resolvedTargets(script, "/tmp").includes("/tmp/note"), "note registered");
     assert.equal(r.undeterminable, true, "unterminated → undeterminable");
   }
 });
 
-test("corpus R18-P1b: local inline computation keeps its behavior label and confirmation", () => {
+test("corpus R18-P1b: local inline computation reaches model review without confirmation tier", () => {
   const script = "cat <<EOF\n$(bash -c 'echo $((6*7))')\\\n";
   const truth = runBash(script);
   assert.ok(truth.stdout.includes("42"), `bash computes 42: ${truth.stdout}`);
   assert.equal(truth.unterminated(), true);
   const analysis = analyzeBashOperation(script, "/tmp", "/tmp");
-  assert.ok(analysis.behaviors.includes("interpreter-inline-execution"),
+  assert.ok(analysis.behaviors.includes("model-review"),
     `inline execution label: ${analysis.behaviors}`);
-  assert.equal(analysis.requiresConfirmation, true);
+  assert.equal(analysis.requiresConfirmation, false);
 });
 
 test("corpus R18-P1c: continuation-open body in a subdirectory reads sub/note", () => {
   const script = "cd sub\ncat <<EOF\n$(cat note)\\\n";
   const truth = runBash(script, { "sub/note": "MARK_subnote\n" });
   assert.ok(truth.read("subnote"), "bash reads sub/note");
-  const r = commandFileTargets(script, "/tmp");
+  const r = extractSimpleFileTargets(script, "/tmp");
   assert.ok(r.targets.some((t) => t.value === "note" && t.cwd === path.resolve("/tmp", "sub")));
   assert.equal(r.undeterminable, true);
 });
@@ -233,7 +233,7 @@ test("corpus R19: first and last body lines both feed substitution analysis", ()
   assert.equal(truth.unterminated(), true);
   const targets = resolvedTargets(script, "/tmp");
   assert.ok(targets.includes("/tmp/extra") && targets.includes("/tmp/note"), `${targets}`);
-  assert.equal(commandFileTargets(script, "/tmp").undeterminable, true);
+  assert.equal(extractSimpleFileTargets(script, "/tmp").undeterminable, true);
 });
 
 test("corpus R19: queued quoted and unquoted bodies only expand where bash expands", () => {
@@ -288,7 +288,7 @@ test("corpus R10-Q3: backslash-quoted delimiter keeps the body literal", () => {
   const targets = resolvedTargets(script, "/tmp");
   assert.ok(!targets.includes("/tmp/note"));
   assert.ok(targets.includes("/tmp/two"));
-  assert.equal(commandFileTargets(script, "/tmp").undeterminable, false);
+  assert.equal(extractSimpleFileTargets(script, "/tmp").undeterminable, false);
 });
 
 test("corpus R10-Q3: mixed-fragment delimiter keeps the body literal", () => {
@@ -309,7 +309,7 @@ test("corpus R9-Z1a: quoted delimiter with literal backslash matches its own wor
   const targets = resolvedTargets(script, "/tmp");
   assert.ok(!targets.includes("/tmp/note"));
   assert.ok(targets.includes("/tmp/two"));
-  assert.equal(commandFileTargets(script, "/tmp").undeterminable, false);
+  assert.equal(extractSimpleFileTargets(script, "/tmp").undeterminable, false);
 });
 
 // ── R11-N1 / R12-N1 · empty quoted delimiter and blank-line termination ─────
@@ -320,7 +320,7 @@ test("corpus R11-N1: empty quoted delimiter ends at a real blank line", () => {
   assert.equal(truth.read("note"), false, "literal body, no expansion");
   assert.ok(truth.read("two"));
   assert.equal(truth.unterminated(), false);
-  const r = commandFileTargets(script, "/tmp");
+  const r = extractSimpleFileTargets(script, "/tmp");
   assert.ok(resolvedTargets(script, "/tmp").includes("/tmp/two"));
   assert.equal(r.undeterminable, false);
 });
@@ -329,10 +329,10 @@ test("corpus R12-N1: trailing newline is not a blank line — heredoc stays unte
   const open = "cat <<''\nbody\n";
   const truth = runBash(open);
   assert.equal(truth.unterminated(), true, "bash warns about the missing delimiter");
-  assert.equal(commandFileTargets(open, "/tmp").undeterminable, true);
+  assert.equal(extractSimpleFileTargets(open, "/tmp").undeterminable, true);
   const closed = "cat <<''\nbody\n\ncat two\n";
   assert.equal(runBash(closed, { two: "MARK_two\n" }).read("two"), true);
-  assert.equal(commandFileTargets(closed, "/tmp").undeterminable, false);
+  assert.equal(extractSimpleFileTargets(closed, "/tmp").undeterminable, false);
 });
 
 // ── R13-S1/S2 · parenthesized groups and multi-line semantics ───────────────
@@ -352,7 +352,7 @@ test("corpus R13-S2: quoted newlines stay inside one filename", () => {
   const script = `cat "${name}"\n`;
   const truth = runBash(script, { [name]: "MARK_multiline\n" });
   assert.ok(truth.read("multiline"), "bash reads the single multi-line filename");
-  const r = commandFileTargets(script, "/tmp");
+  const r = extractSimpleFileTargets(script, "/tmp");
   assert.ok(r.targets.some((t) => t.value === name), `one operand: ${JSON.stringify(r.targets)}`);
 });
 
@@ -368,7 +368,7 @@ test("corpus R14-T2b: paired trailing backslashes leave a literal name; next lin
   const truth = runBash(script, { "note\\": "MARK_notepair\n", two: "MARK_two\n" });
   assert.ok(truth.read("notepair"), "bash reads the file literally named note\\");
   assert.ok(truth.read("two"), "the next line is a separate command");
-  const r = commandFileTargets(script, "/tmp");
+  const r = extractSimpleFileTargets(script, "/tmp");
   assert.ok(r.targets.some((t) => t.value === "note\\"), `literal note\\: ${JSON.stringify(r.targets)}`);
   assert.ok(r.targets.some((t) => t.value === "two"));
 });
@@ -377,7 +377,7 @@ test("corpus R14-T2c: apostrophe inside double quotes folds a continuation into 
   const script = 'cat "it\'s \\\nnote"\n';
   const truth = runBash(script, { "it's note": "MARK_itsnote\n" });
   assert.ok(truth.read("itsnote"), `bash folds the continuation: ${truth.stderr}`);
-  const r = commandFileTargets(script, "/tmp");
+  const r = extractSimpleFileTargets(script, "/tmp");
   assert.ok(r.targets.some((t) => t.value === "it's note"), `${JSON.stringify(r.targets)}`);
 });
 
@@ -387,7 +387,7 @@ test("corpus R15-U2 / R14-T1: continuation before the opening paren binds the sa
   for (const script of [single, cont]) {
     assert.ok(runBash(script, { note: "MARK_note\n" }).read("note"));
     assert.ok(resolvedTargets(script, "/tmp").includes("/tmp/note"));
-    assert.equal(commandFileTargets(script, "/tmp").undeterminable, false);
+    assert.equal(extractSimpleFileTargets(script, "/tmp").undeterminable, false);
   }
 });
 
@@ -435,7 +435,7 @@ test("corpus R7-Y1: quoted redirect spellings name the same file", () => {
   for (const script of forms) {
     const truth = runBash(script);
     assert.ok(truth.wrote("2026.log"), `bash writes 2026.log: ${script}`);
-    const r = commandFileTargets(script, "/tmp");
+    const r = extractSimpleFileTargets(script, "/tmp");
     assert.ok(resolvedTargets(script, "/tmp").includes("/tmp/2026.log"), `${script}`);
     assert.equal(r.undeterminable, false);
   }
@@ -445,7 +445,7 @@ test("corpus R7-Y1b: quoted fd duplication creates no file", () => {
   const script = 'printf x >&"2"\nprintf y 2>&1\n';
   const truth = runBash(script);
   assert.equal(truth.status, 0, "both are valid fd duplications");
-  assert.deepEqual(commandFileTargets(script, "/tmp").targets, [], "fd copies have no file target");
+  assert.deepEqual(extractSimpleFileTargets(script, "/tmp").targets, [], "fd copies have no file target");
 });
 
 test("corpus R7-Y1c: explicit stderr fd with a filename is an ambiguous redirect", () => {
@@ -453,7 +453,7 @@ test("corpus R7-Y1c: explicit stderr fd with a filename is an ambiguous redirect
   const truth = runBash(script);
   assert.ok(/ambiguous redirect/.test(truth.stderr), `bash rejects it: ${truth.stderr}`);
   assert.equal(truth.wrote("2026.log"), false);
-  const r = commandFileTargets(script, "/tmp");
+  const r = extractSimpleFileTargets(script, "/tmp");
   assert.equal(r.undeterminable, true);
 });
 
@@ -462,7 +462,7 @@ test("corpus R9-Z1c: input duplication of a filename is invalid", () => {
   const truth = runBash(script, { note: "MARK_note\n" });
   assert.ok(/ambiguous redirect/.test(truth.stderr));
   assert.equal(truth.read("note"), false, "bash never reads the file");
-  const r = commandFileTargets(script, "/tmp");
+  const r = extractSimpleFileTargets(script, "/tmp");
   assert.equal(r.undeterminable, true);
 });
 
@@ -481,7 +481,7 @@ fd01Test("corpus R9-Z1c-fd01: leading-zero stdout fd writes the file", () => {
   const script = "printf x 01>&file.txt\n";
   const truth = runBash(script);
   assert.ok(truth.wrote("file.txt"), `bash creates file.txt: ${truth.stderr}`);
-  assert.equal(commandFileTargets(script, "/tmp").undeterminable, false);
+  assert.equal(extractSimpleFileTargets(script, "/tmp").undeterminable, false);
   assert.ok(resolvedTargets(script, "/tmp").includes("/tmp/file.txt"));
 });
 
@@ -492,7 +492,7 @@ test("corpus R6-X3: input redirection keeps a leading dash in the filename", () 
     const truth = runBash(script, { "-notes.tsv": "MARK_dash\n", "notes.tsv": "MARK_plain\n" });
     assert.ok(truth.read("dash"), `bash reads -notes.tsv: ${script}`);
     assert.equal(truth.read("plain"), false);
-    const r = commandFileTargets(script, "/tmp");
+    const r = extractSimpleFileTargets(script, "/tmp");
     assert.ok(r.targets.some((t) => t.value === "-notes.tsv"), `${JSON.stringify(r.targets)}`);
   }
 });
@@ -521,7 +521,7 @@ test("corpus R5-V1b: an unknown cluster letter is undeterminable like bash's err
   const script = "sort -rx in.tsv\n";
   const truth = runBash(script, { "in.tsv": "MARK_in\n" });
   assert.notEqual(truth.status, 0, "bash rejects -x");
-  assert.equal(commandFileTargets(script, "/tmp").undeterminable, true);
+  assert.equal(extractSimpleFileTargets(script, "/tmp").undeterminable, true);
 });
 
 test("corpus R5-V1c: &> is one command writing one merged-output file", () => {
@@ -550,7 +550,7 @@ test("corpus R4-W4: a quoted literal tilde is an ordinary file", () => {
   const script = "cat '~'\n";
   const truth = runBash(script, { "~": "MARK_tilde\n" });
   assert.ok(truth.read("tilde"), "bash reads the file literally named ~");
-  const r = commandFileTargets(script, "/tmp");
+  const r = extractSimpleFileTargets(script, "/tmp");
   assert.ok(r.targets.some((t) => t.value === "~"));
   assert.equal(r.undeterminable, false);
   const analysis = analyzeBashOperation("chmod 755 '~'", "/tmp", "/tmp");
@@ -564,7 +564,7 @@ test("corpus R5-V5: mixed escape plus dynamic tail is undeterminable", () => {
   const script = "printf x >\\~$UNSET_SV\n";
   const truth = runBash(script);
   assert.equal(truth.status, 0, "bash expands the unset var to empty and writes '~'");
-  const r = commandFileTargets(script, "/tmp");
+  const r = extractSimpleFileTargets(script, "/tmp");
   assert.equal(r.undeterminable, true, "plugin cannot resolve the mixed operand");
 });
 
@@ -573,7 +573,7 @@ test("corpus R5-V5: mixed escape plus dynamic tail is undeterminable", () => {
 test("corpus R12-R2: dynamic cd makes relative targets undeterminable", () => {
   // Safe divergence: with $SUB unset bash's `cd ""` succeeds and reads
   // $HOME/note; the plugin cannot know that and must stay undeterminable.
-  const r = commandFileTargets('cd "$SUB"; cat note', "/tmp");
+  const r = extractSimpleFileTargets('cd "$SUB"; cat note', "/tmp");
   assert.equal(r.undeterminable, true);
   assert.deepEqual(r.targets, [], "no stale-cwd target registration");
 });

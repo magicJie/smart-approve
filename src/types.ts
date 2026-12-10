@@ -198,12 +198,12 @@ export interface ZodLike {
 
 // ── Domain value objects ─────────────────────────────────────────────
 
-/** Model analysis result from the smol LLM. */
-export interface RiskAnalysis {
-  risk?: string;
-  summary?: string;
-  detail?: string;
-  recommend?: string;
+export type DecisionVerdict = "allow" | "rewrite" | "deny_offtask" | "deny_severe";
+
+export interface ModelDecision {
+  verdict: DecisionVerdict;
+  reason: string;
+  rewrite_hint?: string;
 }
 
 /** A detected risky behavior with localized labels. */
@@ -218,10 +218,6 @@ export interface DangerAnalysis {
   behaviors: string[];
   /** Localized labels for display. */
   labels: { en: string; zh: string }[];
-  /** True if any matched behavior is in the regex-confident deny tier.  In
-   *  auto mode with no usable model verdict this fails closed — except for
-   *  confirmation-required operations, which fall back to the user. */
-  denyTier: boolean;
   /** True if any matched behavior is in the hard-block set. */
   hardBlocked: boolean;
   /** Confirmation-required operation: remembered decisions never apply and
@@ -234,6 +230,8 @@ export interface DangerAnalysis {
    *  unresolved working directory).  The flow then offers no memory choice
    *  and ignores existing entries for that operation. */
   memoryEligible?: boolean;
+  /** Non-authorizing hints handed to model review. */
+  evidence?: { strictPathHint?: boolean };
 }
 
 /** A persisted or in-memory allow-list decision. */
@@ -259,6 +257,7 @@ export interface AllowEntry {
 /** Compact excerpts of the agent's conversation history fed to the LLM. */
 export interface SessionContext {
   firstUser: string | null;
+  recentUser: string[];
   recentAssistant: string[];
 }
 

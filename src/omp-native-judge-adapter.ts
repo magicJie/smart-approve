@@ -56,6 +56,7 @@ export class OmpNativeJudgeDecisionAdapter extends NativeDecisionAdapter {
     input: NativeDecisionInput,
     t: I18n,
     signal?: AbortSignal,
+    deadline?: number,
   ): Promise<NativeDecisionAttempt> {
     const selected = this.parseSelector(modelSpec);
     if (!registry?.find || !selected) return { matched: false };
@@ -110,8 +111,8 @@ export class OmpNativeJudgeDecisionAdapter extends NativeDecisionAdapter {
           state: this.protocol.state(input),
           questions: this.protocol.questions(t),
         }, { signal: requestSignal });
-      });
-      const analysis = this.protocol.parse(result);
+      }, deadline);
+      const analysis = this.protocol.parse(result, input.subject);
       if (!analysis) this.logger.log("OMP native judge returned no valid analysis");
       return { matched: true, analysis };
     } catch (e) {

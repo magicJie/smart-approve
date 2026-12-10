@@ -66,11 +66,3 @@ export function extractAssistantText(
   }
   return deltaBuffer.trim();
 }
-
-/** Whether an empty result warrants one retry on a fresh child.
- *  Reuse of a --no-session child can settle without assistant text;
- *  a bounded fresh-child retry recovers that without paying startup
- *  cost on the happy path. Never retry after an abort. */
-export function shouldRetryFresh(text: string | null, aborted: boolean): boolean {
-  return !text && !aborted;
-}

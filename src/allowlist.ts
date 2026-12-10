@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import type { AllowEntry } from "./types";
-import { normalize, commandFileTargets } from "./behaviors";
+import { normalize, extractSimpleFileTargets } from "./behaviors";
 import { matchCommandGlob, expandHomeLiteral, resolveFilesystemPathCandidates, semanticPathCandidates } from "./paths";
 import type { Logger } from "./logger";
 
@@ -191,7 +191,7 @@ export class AllowList {
       return resolvesInside(expandedSubject, cwd);
     }
 
-    const { targets, undeterminable } = commandFileTargets(content, analysisCwd);
+    const { targets, undeterminable } = extractSimpleFileTargets(content, analysisCwd);
     if (undeterminable) return false;
     if (targets.length === 0) {
       return semanticPathCandidates(cwd, cwd).every(withinDomain);
