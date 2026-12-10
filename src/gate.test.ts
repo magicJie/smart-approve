@@ -24,6 +24,7 @@ function makeConfig(overrides: Partial<SmartApproveConfig> = {}): SmartApproveCo
     mode: "interactive",
     autoBlockRisk: "high",
     autoOnBlock: "block",
+    interactiveOnBlock: "prompt",
     autoFallback: "regex",
     autoInHeadless: false,
     coverage: { eval: true },
@@ -35,6 +36,7 @@ function makeConfig(overrides: Partial<SmartApproveConfig> = {}): SmartApproveCo
     rpcIdleTimeoutMs: 600_000,
     model: "@tiny",
     autoAllowBehaviors: [],
+    strictPaths: [],
     ...overrides,
   };
 }

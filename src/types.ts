@@ -198,7 +198,15 @@ export interface ZodLike {
 
 // ── Domain value objects ─────────────────────────────────────────────
 
-/** Model analysis result from the smol LLM. */
+export type DecisionVerdict = "allow" | "rewrite" | "deny_offtask" | "deny_severe";
+
+export interface ModelDecision {
+  verdict: DecisionVerdict;
+  reason: string;
+  rewrite_hint?: string;
+}
+
+/** Legacy model analysis retained while adapters migrate to ModelDecision. */
 export interface RiskAnalysis {
   risk?: string;
   summary?: string;

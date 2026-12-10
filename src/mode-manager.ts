@@ -28,16 +28,16 @@ export class ModeManager {
     private readonly coverage: CoverageSummary,
   ) {}
 
-  /** Flip interactive <-> auto.  Returns the new mode. */
-  toggle(): ApprovalMode {
+  /** Flip interactive <-> auto. Changes stay session-local unless persisted explicitly. */
+  toggle(persist = false): ApprovalMode {
     const next: ApprovalMode = this.configStore.config.mode === "auto" ? "interactive" : "auto";
-    return this.set(next);
+    return this.set(next, persist);
   }
 
-  /** Switch to a specific mode (no-op when already there). */
-  set(mode: ApprovalMode): ApprovalMode {
+  /** Switch to a specific mode; persist only on explicit request. */
+  set(mode: ApprovalMode, persist = false): ApprovalMode {
     this.configStore.update({ mode });
-    this.configStore.persist();
+    if (persist) this.configStore.persist();
     this.logger.log(`mode-manager: switched to ${mode}`);
     return mode;
   }
@@ -47,9 +47,11 @@ export class ModeManager {
     const c = this.configStore.config;
     return [
       `mode: ${c.mode}`,
-      `autoBlockRisk: ${c.autoBlockRisk}`,
-      `autoFallback: ${c.autoFallback} (legacy key; no-verdict operations ask with UI and block without UI)`,
-      `autoInHeadless: ${c.autoInHeadless} (valid model verdicts only; no verdict blocks without UI)`,
+      `autoOnBlock: ${c.autoOnBlock}`,
+      `interactiveOnBlock: ${c.interactiveOnBlock}`,
+      `autoBlockRisk: ${c.autoBlockRisk} (legacy ignored key)`,
+      `autoFallback: ${c.autoFallback} (legacy ignored key)`,
+      `autoInHeadless: ${c.autoInHeadless}`,
       `llmAnalysis: ${c.llmAnalysis}`,
       `coverage: bash=${this.coverage.bash} eval=${this.coverage.eval} proc-input=${this.coverage.procInput} protected-paths=${this.coverage.protectedPaths ? "direct-tools" : "false"}`,
       "eval-scope: current cell only; helpers or MCP calls created in earlier cells are not visible to static review",
