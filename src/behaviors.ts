@@ -58,10 +58,10 @@ function maskHeredocs(command: string): {
   bodies: { prefix: string; body: string; quoted: boolean }[];
 } {
   const bodies: { prefix: string; body: string; quoted: boolean }[] = [];
-  const text = command.replace(/^(.*?)<<-?[ \t]*(['"]?)([A-Za-z0-9_]+)\2[^\n]*\n([\s\S]*?)^[ \t]*\3[ \t]*$/gm,
-    (_whole, prefix: string, quote: string, _delimiter: string, body: string) => {
-      bodies.push({ prefix, body, quoted: quote !== "" });
-      return `${prefix}\n`;
+  const text = command.replace(/^(.*?)<<-?[ \t]*(['"]?)([A-Za-z0-9_]+)\2([^\n]*)\n([\s\S]*?)^[ \t]*\3[ \t]*$/gm,
+    (_whole, prefix: string, quote: string, _delimiter: string, tail: string, body: string) => {
+      bodies.push({ prefix: `${prefix}${tail}`, body, quoted: quote !== "" });
+      return `${prefix}${tail}\n`;
     });
   return { text, undeterminable: /<<(?!<)/.test(text), bodies };
 }
@@ -120,6 +120,7 @@ function targetResult(invocation: CommandInvocation, cwd: string, home: string, 
     }
   }
   const directoryWrites: { source: string; directory: string }[] = [];
+  const moveSources = writeOnly && name === "mv" ? [...raws] : [];
   if (["cp", "mv", "install", "ln", "link"].includes(name)) {
     if (writeOnly) {
       let directory: string | undefined;
@@ -162,6 +163,7 @@ function targetResult(invocation: CommandInvocation, cwd: string, home: string, 
     raws = [];
   }
   const targets: Target[] = [];
+  raws.push(...moveSources);
   let undeterminable = false;
   for (const raw of raws) {
     const value = expandedRaw(raw, home);

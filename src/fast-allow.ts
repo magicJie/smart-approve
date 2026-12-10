@@ -1,6 +1,7 @@
 /** Bounded read-only command/subcommand/denied-flag table for Layer 2. */
 import { evaluateShellWord, isAssignment, roughTokenize } from "./paths";
 import * as path from "node:path";
+import * as fs from "node:fs";
 
 interface ReadonlyRule { subs?: string[]; deny?: string[] }
 const TABLE: Record<string, ReadonlyRule> = {
@@ -32,6 +33,7 @@ const RUNNERS: Record<string, true> = Object.fromEntries(
 const SSH_OPTIONS: Record<string, true> = Object.fromEntries(
   ["batchmode", "connecttimeout", "stricthostkeychecking", "updatehostkeys"].map((name) => [name, true]),
 );
+const TRUSTED_EXECUTABLE_DIRECTORIES = new Set(["/bin", "/usr/bin", "/usr/local/bin", "/sbin", "/usr/sbin"]);
 
 function hasDeniedFlag(args: string[], flags: string[]): boolean {
   return args.some((arg) => flags.some((flag) => {
@@ -107,7 +109,10 @@ function validSsh(rawArgs: string[], depth: number): boolean {
     else positional.push(rawArgs[i]);
   }
   if (positional.length !== 2 || /[$`*?\[\]{}]/.test(evaluateShellWord(positional[0]))) return false;
-  return isFastAllow(evaluateShellWord(positional[1]), depth + 1);
+  const remote = positional[1];
+  const singleQuotedLiteral = /^'[^']*'$/.test(remote);
+  if (!singleQuotedLiteral && /[$`]/.test(remote)) return false;
+  return isFastAllow(evaluateShellWord(remote), depth + 1);
 }
 
 function validUniq(args: string[]): boolean {
@@ -138,8 +143,10 @@ function validInvocation(stage: string, depth: number): boolean {
   const program = evaluateShellWord(tokens[index]);
   const normalizedProgram = path.posix.normalize(program);
   if (program.includes("/")) {
-    const trustedDirectories = new Set(["/bin", "/usr/bin", "/usr/local/bin", "/sbin", "/usr/sbin"]);
-    if (!trustedDirectories.has(path.posix.dirname(normalizedProgram))) return false;
+    if (program.split(/[\\/]+/).includes("..")) return false;
+    let realProgram: string;
+    try { realProgram = fs.realpathSync(program); } catch { return false; }
+    if (!TRUSTED_EXECUTABLE_DIRECTORIES.has(path.posix.dirname(realProgram))) return false;
   }
   const name = path.posix.basename(normalizedProgram).toLowerCase();
   const rawArgs = tokens.slice(index + 1);
@@ -164,7 +171,7 @@ function validInvocation(stage: string, depth: number): boolean {
   if (name === "sre") return ["check", "status", "ps", "logs", "health", "inspect", "list", "diff", "version", "-h", "--help"].includes(args[0]);
   const rule = TABLE[name];
   if (!rule || hasDeniedFlag(args, rule.deny ?? [])) return false;
-  if (name === "git" && args[0] === "grep" && args.some((arg) => /^-O/.test(arg))) return false;
+  if (name === "git" && args[0] === "grep" && hasDeniedFlag(args, ["-O"])) return false;
   if (rule.subs) {
     const sub = args.find((arg) => !arg.startsWith("-"));
     return sub !== undefined && rule.subs.includes(sub);

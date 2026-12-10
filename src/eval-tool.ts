@@ -167,7 +167,7 @@ export class EvalToolGate extends ToolGate {
 
     for (const target of writeTargets.paths) {
       const candidates = writeCwds.flatMap((writeCwd) =>
-        resolveFilesystemPathCandidates(target, writeCwd),
+        semanticPathCandidates(target, writeCwd),
       );
       const normalizedCandidates = candidates.map((candidate) => candidate.replace(/\\/g, "/"));
       if (

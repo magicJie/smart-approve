@@ -1491,9 +1491,9 @@ function fileTargetsOfInvocation(
     const operands = stagePathArgs(rawArgs, skip);
     return { targets: [...optionTargets, ...operands], complete };
   }
-  // Unknown command with operands: cannot prove domain membership.
-  const operands = stagePathArgs(rawArgs);
-  return { targets: [], complete: operands.length === 0 };
+  // Unknown commands are indeterminate even with no operands: domain
+  // allowlist decisions must never fall back to cwd-only membership.
+  return { targets: [], complete: false };
 }
 
 const ALL_OPERAND_WRITERS: Record<string, true> = {

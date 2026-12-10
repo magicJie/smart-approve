@@ -119,8 +119,17 @@ export class RpcModelInvoker {
       this.idleTimer = null;
     }
     if (this.proc && this.isAlive) {
+      const proc = this.proc;
       this.logger.log("rpc: killing model invoker process");
-      this.proc.kill("SIGTERM");
+      proc.kill("SIGTERM");
+      const forceKill = setTimeout(() => {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          this.logger.log("rpc: SIGTERM grace expired; sending SIGKILL");
+          proc.kill("SIGKILL");
+        }
+      }, 500);
+      forceKill.unref();
+      proc.once("exit", () => clearTimeout(forceKill));
     }
     this.proc = null;
     this.rl?.close();

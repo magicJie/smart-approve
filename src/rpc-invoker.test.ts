@@ -10,6 +10,7 @@ function fakeRpc(dir: string): string {
   const bin = path.join(dir, "fake-rpc");
   fs.writeFileSync(bin, `#!${process.execPath}
 const readline = require("node:readline");
+const fs = require("node:fs");
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
 let ignoreTerm = false;
@@ -19,9 +20,9 @@ rl.on("line", (line) => {
   if (frame.type === "prompt") {
     if (frame.message === "stuck") {
       ignoreTerm = true;
+      fs.writeFileSync(${JSON.stringify(path.join(dir, "stuck.pid"))}, String(process.pid));
       setTimeout(() => {
         send({ type: "agent_end", isTerminal: true, messages: [{ role: "assistant", content: "stale" }] });
-        process.exit(0);
       }, 1600);
       return;
     }
@@ -37,14 +38,21 @@ send({ type: "ready", protocolVersion: 1 });
 test("RPC timeout kills a stuck child and isolates late frames from the next request", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-rpc-stuck-"));
   const invoker = new RpcModelInvoker(fakeRpc(dir), new Logger(dir), 0);
+  let stuckPid: number | undefined;
   try {
     const started = Date.now();
     assert.equal(await invoker.prompt("@tiny", "stuck", { timeoutMs: 20 }), null);
     assert.equal(await invoker.prompt("@tiny", "slow", { timeoutMs: 3_000 }), "slow");
+    stuckPid = Number(fs.readFileSync(path.join(dir, "stuck.pid"), "utf8"));
     assert.ok(Date.now() - started >= 1_500, "abort grace elapsed before forced cleanup");
     assert.equal(invoker.isAlive, true, "replacement child is alive");
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    assert.throws(() => process.kill(stuckPid!, 0), (error: NodeJS.ErrnoException) => error.code === "ESRCH");
   } finally {
     invoker.dispose();
+    if (stuckPid !== undefined) {
+      try { process.kill(stuckPid, "SIGKILL"); } catch { /* already reaped */ }
+    }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

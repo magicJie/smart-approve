@@ -36,8 +36,19 @@ test("L1 preserves mv sources and explicit output targets with semantic path res
   }
 });
 
+test("L1 preserves heredoc declaration tails and mv source writes", () => {
+  hard("cat <<EOF > /etc/shadow\nbody\nEOF", "write-system-credential");
+  hard("cat <<EOF | tee /etc/shadow\nbody\nEOF", "write-system-credential");
+  const strictMove = analyzeCommand("mv /data/sre-bsj/source /tmp/destination", { strictPaths: ["/data/sre-bsj"] });
+  assert.equal(strictMove.hardBlocked, true);
+  assert.ok(strictMove.behaviors.includes("strict-path-write"));
+  const strictHeredoc = analyzeCommand("cat <<EOF > /data/sre-bsj/out\nbody\nEOF", { strictPaths: ["/data/sre-bsj"] });
+  assert.equal(strictHeredoc.hardBlocked, true);
+  assert.ok(strictHeredoc.behaviors.includes("strict-path-write"));
+});
+
 test("file target extraction marks incomplete commands undeterminable", () => {
-  for (const command of ["custom-write --out result.txt", "sed -n 1p", "unknown-command --write file"]) {
+  for (const command of ["custom-write --out result.txt", "sed -n 1p", "unknown-command --write file", "unknown-command"]) {
     const result = extractSimpleFileTargets(command, "/tmp");
     assert.equal(result.undeterminable, true, command);
   }
@@ -160,7 +171,7 @@ test("L2 allows simple read-only pipelines and exact null/fd redirections", () =
 test("L2 rejects every named execution and output bypass", () => {
   for (const command of [
     "rg --pre cat foo", "rg --pre-glob=x foo", "fd -x rm", "fd -X rm", "fd --exec=rm", "fd --exec-batch rm",
-    "git -c core.pager=sh status", "git diff --output=x", "git log --output=x", "git grep -Ovim foo", "git grep --open-files-in-pager=x foo",
+    "git -c core.pager=sh status", "git diff --output=x", "git log --output=x", "git grep -Ovim foo", "git grep -nO foo", "git grep -iO foo", "git grep --open-files-in-pager=x foo",
     "tree -o out", "uniq input.txt output.txt", "xxd -r input", "hostname newname", "date -s now", "date --set=now",
     "sort -o out input", "sort --output=out input", "find . -exec rm {} +", "find . -execdir rm {} +",
     "find . -ok rm {} ;", "find . -okdir rm {} ;", "find . -delete", "find . -fls out", "find . -fprint out",
@@ -193,7 +204,7 @@ test("orca and sre L2 tables expose only read-only commands", () => {
 test("recursive read-only SSH allows depth one and literal commands only", () => {
   for (const command of [
     "ssh laptop 'git status'", "ssh -o BatchMode=yes -o ConnectTimeout=3 laptop 'rg foo | head'",
-    "ssh -oBatchMode=yes laptop 'ls'",
+    "ssh -oBatchMode=yes laptop 'ls'", "ssh laptop 'echo $HOME'",
   ]) assert.equal(isFastAllow(command), true, command);
   for (const command of [
     "ssh laptop 'touch x'", "ssh laptop 'ssh other ls'", "ssh -L 8080:localhost:80 laptop 'ls'",
@@ -204,16 +215,31 @@ test("recursive read-only SSH allows depth one and literal commands only", () =>
 
 test("L2 rejects adversarial paths, assignments, clusters, heredoc tails, and SSH composition", () => {
   for (const command of [
-    "./cat file", "/tmp/ls", "/bin/../tmp/cat file", "FOO=bar ls", "LD_PRELOAD=/tmp/x ls",
+    "./cat file", "/tmp/ls", "/bin/../tmp/cat file", "/usr/bin/../bin/cat file", "FOO=bar ls", "LD_PRELOAD=/tmp/x ls",
     "PATH=/tmp:$PATH git status", "GIT_SSH_COMMAND=/tmp/x git status", "PAGER=/tmp/x git log",
     "fd -Hix pattern", "fd -HX pattern", "tree -ro out", "sort -ro out input", "xxd -pr input",
     "printf x 2>&1foo", "xxd input output", "cat <<\"EOF\" > /tmp/out\nbody\nEOF",
     "cat <<\"EOF\" | tee /tmp/out\nbody\nEOF", "ssh laptop \"echo ok; touch /tmp/x\"",
+    "ssh laptop \"echo $HOME\"", "ssh laptop \"echo `id`\"",
     "ssh laptop 'echo ok | tee /tmp/out'", "ssh laptop \"echo ok && rm -rf ./x\"",
   ]) assert.equal(isFastAllow(command), false, command);
 
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-exec-link-"));
+  try {
+    const link = path.join(root, "cat");
+    fs.symlinkSync("/bin/cat", link);
+    assert.equal(isFastAllow(`${link} file`), true, "real target remains trusted");
+    const payload = path.join(root, "payload");
+    fs.writeFileSync(payload, "#!/bin/sh\n", { mode: 0o700 });
+    fs.unlinkSync(link);
+    fs.symlinkSync(payload, link);
+    assert.equal(isFastAllow(`${link} file`), false, "real target escapes trusted directories");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+
   for (const command of [
-    "/bin/cat file", "/usr/bin/ls", "/usr/local/bin/rg foo", "/sbin/fdisk -l", "/usr/sbin/fdisk -l",
+    "/bin/cat file", "/usr/bin/ls",
     "printf x 2>&1 foo", "cat <<\"EOF\" | head\nbody\nEOF", "ssh laptop 'echo ok | head'",
   ]) assert.equal(isFastAllow(command), true, command);
 });

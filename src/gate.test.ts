@@ -1,5 +1,8 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { ExtensionCtx, AgentToolResult, ModelDecision } from "./types.ts";
 import { getI18n, type Lang } from "./i18n.ts";
 import { AutoDecisionPolicy } from "./policy.ts";
@@ -311,8 +314,26 @@ test("Eval checks confirmed writes even when the same cell has a dynamic write",
   assert.equal(h.calls.analyze, 0);
 });
 
+test("Eval semantic candidates resolve symlinks before parent traversal", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-eval-symlink-"));
+  try {
+    const strict = path.join(root, "strict");
+    const nested = path.join(strict, "nested");
+    fs.mkdirSync(nested, { recursive: true });
+    const alias = path.join(root, "alias");
+    fs.symlinkSync(nested, alias, "dir");
+    const target = `${alias}/../.smoke`;
+    const h = makeHarness({ mode: "auto", strictPaths: [strict] });
+    const result = await run(EvalToolGate, h, { language: "js", code: `await write(${JSON.stringify(target)}, 'x')` });
+    assert.equal(code(result), "HARD_BLOCK");
+    assert.equal(h.calls.analyze, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Bash explicit protected writes fail closed unattended including output options", async () => {
-  for (const command of ["echo x > .git/config", "sort -o .git/config input"]) {
+  for (const command of ["echo x > .git/config", "sort -o .git/config input", "mv .env /tmp/protected-source-moved"]) {
     const h = makeHarness({ mode: "auto", autoInHeadless: true }, { hasUI: false });
     const result = await run(BashToolGate, h, { command });
     assert.equal(code(result), "NEEDS_APPROVAL", command);
