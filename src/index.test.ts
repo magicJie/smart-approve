@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, after } from "node:test";
+const workerEnvironment = Object.fromEntries(["OMP_UNATTENDED", "OMP_SESSION_ROLE", "ORCA_DISPATCH_ID", "ORCA_TASK_ID"].map((key) => [key, process.env[key]]));
+for (const key of Object.keys(workerEnvironment)) delete process.env[key];
+after(() => {
+  for (const [key, value] of Object.entries(workerEnvironment)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -230,7 +238,7 @@ test("OMP native wrappers preserve schemas, rewritten Eval input, proc guards, a
 
     smartApprove(host.api);
     assert.equal(host.registered.length, 0);
-    const ctx = makeContext(host.delegated, host.notices);
+    const ctx = makeContext(host.delegated, host.notices, true);
     await host.initialize(ctx);
     assert.deepEqual(host.registered.map((tool) => tool.name), ["bash", "eval"]);
     assert.strictEqual(host.registered[0].parameters, bashSchema);
@@ -255,6 +263,7 @@ test("OMP native wrappers preserve schemas, rewritten Eval input, proc guards, a
     const safeBashResult = await bashTool.execute("background", safeBashParams, undefined, undefined, ctx);
     assert.equal(safeBashResult.content[0].text, "native result");
     assert.deepEqual(host.delegated[1], safeBashParams);
+    ctx.hasUI = false;
 
     fs.mkdirSync(path.join(home, ".aws"), { recursive: true });
     fs.symlinkSync(path.join(home, ".aws"), path.join(home, "aws-link"), "dir");
@@ -589,7 +598,7 @@ test("auto mode protected-path review asks with UI and blocks without UI", async
   await withTemporaryHome(async (home) => {
     fs.writeFileSync(
       path.join(home, ".omp", "agent", "smart-approve.json"),
-      JSON.stringify({ mode: "auto", autoInHeadless: false, llmAnalysis: false }),
+      JSON.stringify({ mode: "auto", autoOnBlock: "prompt", autoInHeadless: false, llmAnalysis: false }),
     );
     const host = makeHost([
       builtin("bash", { native: "bash" }),
@@ -697,7 +706,7 @@ test("OMP tracks proc cwd changes so later relative protected writes are gated",
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-proc-cwd-"));
     const awsDir = path.join(workspace, ".aws");
     fs.mkdirSync(awsDir);
-    const ctx = makeContext(host.delegated, host.notices, false, "test-session", workspace);
+    const ctx = makeContext(host.delegated, host.notices, true, "test-session", workspace);
     await host.initialize(ctx);
 
     const bashTool = host.registered.find((tool) => tool.name === "bash")!;
@@ -712,6 +721,7 @@ test("OMP tracks proc cwd changes so later relative protected writes are gated",
       ctx,
     );
     const shellChange = "ln -s /etc link && cd link";
+    ctx.hasUI = false;
     // The missing `link` target is confirmation-worthy at gate time; simulate
     // an approved execution that creates the symlink and changes cwd.
     fs.symlinkSync("/etc", path.join(workspace, "link"), "dir");
@@ -724,11 +734,12 @@ test("OMP tracks proc cwd changes so later relative protected writes are gated",
       ctx,
     );
     const shellBlocked = await toolCall(
-      { toolName: "write", input: { path: "proc://shell-cwd", content: "cat passwd" } },
+      { toolName: "write", input: { path: "proc://shell-cwd", content: "echo secret > .env" } },
       ctx,
     );
     assert.equal(isBlocked(shellBlocked), true);
 
+    ctx.hasUI = true;
     await bashTool.execute(
       "dynamic-shell",
       { command: "bash", name: "dynamic-shell", pty: true },
@@ -736,6 +747,7 @@ test("OMP tracks proc cwd changes so later relative protected writes are gated",
       undefined,
       ctx,
     );
+    ctx.hasUI = false;
     await toolResult(
       {
         toolName: "write",
@@ -750,6 +762,7 @@ test("OMP tracks proc cwd changes so later relative protected writes are gated",
     );
     assert.equal(isBlocked(unresolvedCwdBlocked), true);
 
+    ctx.hasUI = true;
     await bashTool.execute(
       "chain-shell",
       { command: "bash", name: "chain-shell", pty: true },
@@ -758,6 +771,7 @@ test("OMP tracks proc cwd changes so later relative protected writes are gated",
       ctx,
     );
     const canonicalWorkspace = fs.realpathSync(workspace);
+    ctx.hasUI = false;
     const upToRoot = path.relative(canonicalWorkspace, "/") || ".";
     const chainBlocked = await toolCall(
       {
@@ -785,6 +799,7 @@ test("OMP tracks proc cwd changes so later relative protected writes are gated",
       assert.fail("expected absolute cd after a missing target to be checked");
     }
 
+    ctx.hasUI = true;
     await bashTool.execute(
       "python",
       { command: "python3", name: "python-cwd", pty: true },
@@ -793,6 +808,7 @@ test("OMP tracks proc cwd changes so later relative protected writes are gated",
       ctx,
     );
     const chdirCode = `import os\nos.chdir(${JSON.stringify(awsDir)})`;
+    ctx.hasUI = false;
     assert.equal(
       await toolCall(
         { toolName: "write", input: { path: "proc://python-cwd", content: chdirCode } },
@@ -822,6 +838,34 @@ test("OMP tracks proc cwd changes so later relative protected writes are gated",
   });
 });
 
+test("direct file tools hard-block confirmed strictPaths targets", async () => {
+  await withTemporaryHome(async (home) => {
+    fs.writeFileSync(
+      path.join(home, ".omp", "agent", "smart-approve.json"),
+      JSON.stringify({ strictPaths: ["/data/sre-bsj"] }),
+    );
+    const host = makeHost([
+      builtin("bash", { native: "bash" }),
+      builtin("eval", { native: "eval" }),
+      builtin("write", { native: "write" }),
+    ]);
+    smartApprove(host.api);
+    const ctx = makeContext(host.delegated, host.notices, true);
+    await host.initialize(ctx);
+    const callHandler = host.handlers.get("tool_call")!.at(-1)!;
+    const blocked = await callHandler(
+      { toolName: "write", input: { path: "/data/sre-bsj/.smoke", content: "x" } },
+      ctx,
+    );
+    if (!isBlocked(blocked)) assert.fail("expected strict path hard block");
+    assert.match(blocked.reason, /^\[HARD_BLOCK\]/);
+    assert.equal(await callHandler(
+      { toolName: "write", input: { path: "notes.md", content: "x" } },
+      ctx,
+    ), undefined);
+  });
+});
+
 test("OMP retains detached service classification after owner-session shutdown", async () => {
   await withTemporaryHome(async () => {
     const host = makeHost([
@@ -830,13 +874,14 @@ test("OMP retains detached service classification after owner-session shutdown",
       builtin("write", { native: "write" }),
     ]);
     smartApprove(host.api);
-    const owner = makeContext(host.delegated, host.notices, false, "owner-session");
+    const owner = makeContext(host.delegated, host.notices, true, "owner-session");
     await host.initialize(owner);
 
     const bashTool = host.registered.find((tool) => tool.name === "bash")!;
     const serviceParams = { command: "bash", name: "detached-shell", pty: true };
     const serviceResult = await bashTool.execute("service", serviceParams, undefined, undefined, owner);
     assert.equal(serviceResult.content[0].text, "native result");
+    owner.hasUI = false;
 
     const toolCall = host.handlers.get("tool_call")!.at(-1)!;
     const toolResult = host.handlers.get("tool_result")!.at(-1)!;

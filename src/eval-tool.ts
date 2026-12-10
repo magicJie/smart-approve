@@ -149,7 +149,6 @@ export class EvalToolGate extends ToolGate {
     let hardBlocked = analysis.hardBlocked;
     let hardBlockedBySystemWrite = false;
     let requiresConfirmation = analysis.requiresConfirmation ?? false;
-    let denyTier = analysis.denyTier;
     // Operations whose actual target depends on runtime cwd state, or whose
     // write target cannot be resolved statically, cannot be represented by a
     // stable remembered decision: the same cell text can write elsewhere after
@@ -161,17 +160,10 @@ export class EvalToolGate extends ToolGate {
       !unresolvedCwdOperation;
 
     if (sensitiveCwd) behaviors.add("eval-sensitive-working-directory");
-    // `xd://` writes are host-tool invocations, not filesystem writes; keep
-    // them reviewable so the model sees the tool name and its arguments.
-    // Without a valid verdict they remain deny-tier and auto mode blocks.
+    // `xd://` writes are host-tool invocations; keep them visible to L3.
     if (hostToolTargets.length > 0) {
       behaviors.add("eval-host-tool-invocation");
-      // An `xd://` write dispatches a host tool whose side effects are not
-      // visible to the file-target analysis.  Without a model verdict, auto
-      // mode must not treat that as safe.
-      denyTier = true;
     }
-    if (behaviors.has("eval-mcp-tool-invocation")) denyTier = true;
 
     for (const target of writeTargets.paths) {
       const candidates = writeCwds.flatMap((writeCwd) =>
@@ -214,12 +206,9 @@ export class EvalToolGate extends ToolGate {
 
     if (dynamicWrite) {
       behaviors.add("eval-dynamic-file-write");
-      denyTier = true;
-      requiresConfirmation = true;
     }
     if (dynamicCwdWithSpawn || unresolvedCwdOperation) {
       behaviors.add("eval-unresolved-working-directory");
-      requiresConfirmation = true;
     }
 
     const nextBehaviors = [...behaviors];
@@ -268,7 +257,6 @@ export class EvalToolGate extends ToolGate {
       behaviors: nextBehaviors,
       labels,
       hardBlocked,
-      denyTier,
       requiresConfirmation,
       memoryEligible,
     };

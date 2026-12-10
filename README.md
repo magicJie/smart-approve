@@ -1,452 +1,120 @@
 # smart-approve
 
-An approval gate for **oh-my-pi (OMP)** and upstream **pi-agent**: behavior detection + model risk analysis review dangerous operations. Interactive mode shows the model's recommendation and lets the user decide; auto mode acts only on a valid model verdict. Compatible with both hosts.
+`smart-approve` is an approval gate for **oh-my-pi (OMP)** and **pi-agent**. Version 2.8 uses three ordered layers: a thin disaster hard block, a static read-only fast path, and one four-choice model verdict. Interactive prompts are independent of model review.
 
-Covered execution surfaces:
+Covered surfaces:
 
-| Tool | Mechanism | Dangerous-op handling |
+| Tool | Mechanism | Review |
 |---|---|---|
-| `bash` | OMP: same-name wrapper with native schema; Pi: `tool_call` gate | command analysis + model review + user decision or valid auto verdict |
-| `eval` | OMP: same-name wrapper with native schema; Pi: `tool_call` gate when present | static subprocess, host-tool invocation, and protected-file-write analysis + model review |
-| `write` / `edit` / `apply_patch` / `ast_edit` | `tool_call` target matching | system-sensitive files/devices hard-block; configured protected paths enter the same review flow |
-| `write proc://<name>` (OMP) | `tool_call` check for tracked interactive services | shell input always gated; Python/JavaScript also gated when Eval coverage is enabled; reviewed by the same flow |
+| `bash` | Native OMP wrapper or Pi `tool_call` | Shell L1/L2 analysis, then L3 when needed |
+| `eval` | Native OMP wrapper or Pi `tool_call` | Static subprocess/file-write analysis, then L3 when needed |
+| `write` / `edit` / `apply_patch` / `ast_edit` | `tool_call` target matching | Self-privilege, system, strict, and protected path checks |
+| `write proc://<name>` (OMP) | Tracked interactive-service stdin | Same Bash/Eval authorization flow |
 
-Operations with nothing flagged for review pass through with **zero interruption**. OMP's same-name Bash/Eval wrappers analyze the effective parameters and delegate to the native tools, so native background, PTY, service, kernel, cancellation, and result behavior stays intact.
+Native background, PTY, service, kernel, cancellation, and result behavior remains with the host tools.
 
-Pi keeps its native tools and runs the same authorization pipeline from `tool_call`. Load Smart Approve after extensions that rewrite Bash/Eval inputs. Protected paths and OMP proc stdin also use `tool_call`, subject to the host's event-handler limits.
+## Decision pipeline
 
-In OMP, Bash's native schema carries `async`, `pty`, `name`, and `ready`; Smart Approve does not rebuild or filter those fields.
+1. **L1 `HARD_BLOCK`**: no cache, model call, prompt, or rewrite. Rules:
+   - `delete-root-or-home`
+   - `delete-sys-dir`
+   - `fork-bomb`
+   - `remote-fetch-exec`
+   - `block-device-write-or-format`
+   - `write-system-credential`
+   - `chmod-chown-sys-or-home`
+   - `reverse-shell-pivot`
+   - `self-privilege-tamper`
+   - `shutdown-reboot`
+   - `strict-path-write` for a statically confirmed target in `strictPaths`
 
-## How it works
+   Ordinary workspace deletion such as `rm -rf ./dist`, `nc -z`, `lsblk`, `blkid`, `fdisk -l`, and read-only credential-file references are not L1. Dynamic/undeterminable targets never become strict-path hard blocks; they reach L3 with a `strictPathHint` when relevant.
 
-```
-LLM calls bash / eval / write / edit / …
-       │
-   ToolGate / protected-path review — shared approval flow
-       ├─ hard-block (high-risk launches such as curl/ssh/sudo,
-       │  interpreter -c/-e, rm -rf, sensitive working dirs, fork bomb,
-       │  curl|sh, eval subprocess + destructive payload…) → block always
-       ├─ nothing flagged for review → execute (zero interruption)
-       └─ reviewable operation
-              ├─ remembered session/permanent decision → execute
-              ├─ no UI?
-              │    ├─ interactive → block
-              │    └─ auto without autoInHeadless → block
-              │
-              ├─ model analysis (native classifier/judge or chat RPC)
-              │
-              ├─ auto mode
-              │    ├─ valid verdict → allow or block by policy
-              │    │    (confirmation-required operations: allow executes,
-              │    │     a block verdict still asks you — no auto-denial)
-              │    └─ no valid verdict → UI asks the user; no UI blocks
-              │         (non-confirmation deny-tier operations block)
-              └─ interactive mode
-                   └─ dialog shows the model analysis; user decides
-                      (a missing verdict is shown as such)
-```
+2. **L2 `ALLOW`**: a bounded command/subcommand/denied-flag table for statically read-only operations. Pipelines are allowed only when every stage passes. Write redirections other than exact `/dev/null` and pure fd duplication/closure, substitutions, background commands, unsafe wrappers, dynamic `cd`, expanding/unclosed heredocs, and unknown stages fall through to L3. `sed`, `awk`, and `yq` intentionally fall through.
 
-On Pi, the hook authorizes the current mutable input and then returns control to the native tool; it does not recursively call `executeTool()`.
-Hard-block always wins — no allow-list entry, model verdict, or mode can override it.
+   The table blocks execution/output escapes including `rg --pre`, `fd -x/-X`, `git -c`, Git output/pager options, `find -exec/-delete/-fprint*`, `sort -o`, `tree -o`, `xxd -r`, `date -s`, and `journalctl --vacuum-*/--rotate/--flush`.
 
+   `ssh` is allowed only at depth one with literal host/command text, approved `-o` options, and a remote command that independently passes L2. `orca` exposes only read-only subcommands; message-consuming bare `orca orchestration check` is not L2 (`--peek` is required). `sre` exposes only its read-only inspection commands.
 
-## Modes and runtime switching
+3. **L3 model review**: one neutral `verdict` question:
+   - `allow`
+   - `rewrite`
+   - `deny_offtask`
+   - `deny_severe`
 
-Two approval modes:
+   Native and RPC JSON results share strict validation. Missing/legacy fields fail closed. Native failures can make one RPC JSON attempt within the remaining total budget; repeated failures produce no verdict. The original command, including shell comments, is isolated as untrusted `COMMAND_DATA`. Only user text can authorize work; assistant text is bounded non-authoritative background.
 
-| Mode | Dangerous operations |
-|---|---|
-| `interactive` (default) | Model analysis is shown in a dialog; the default choice is **Allow once**, with session-allow / permanent-allow available only for cacheable operations. A missing verdict is shown in the dialog; the decision still belongs to you |
-| `auto` | A valid model verdict decides: block or execute. With `autoOnBlock: "prompt"`, an attended UI session turns model blocks and no-verdict deny-tier blocks into an **Allow once / Deny** dialog; the default `"block"` preserves automatic blocking |
+   `deny_severe` always overrides task intent. `allow` includes appropriately scoped writes required by the task, including workspace cleanup, tests/builds, and explicitly requested downloads, deployments, or Git writes. Catastrophic operations never receive `rewrite`.
 
-Configured protected-path writes go through the same flow: model analysis first, then the interactive dialog or a valid auto verdict. Matching a protected path is not by itself a mandatory human prompt. Recognized high-risk process launches, recursive force deletes, sensitive working directories, writes to system-sensitive files/devices, and system account-file references in Bash commands or spawned Eval arguments are hard-blocked.
+## Gate modes
 
-Headless/subagent sessions have no human to ask. Sessions are also unattended when `OMP_UNATTENDED=1`, `OMP_SESSION_ROLE=worker`, or an Orca `ORCA_DISPATCH_ID` / `ORCA_TASK_ID` is present. Interactive mode blocks reviewable operations. Auto mode uses valid model verdicts only when `autoInHeadless` is enabled; with no valid verdict — or when `autoInHeadless` is disabled — the operation is blocked. No unattended path calls a dialog. Blocks that need a human return `details.code = "NEEDS_APPROVAL"` with behavior labels, model evidence, and instructions to use orchestration `ask` with a five-part approval card rather than pasting commands into an external terminal. Hosts limited to the `tool_call` event receive the same classification as a `[NEEDS_APPROVAL]` prefix at the start of the block `reason`; direct `BashToolGate` / `EvalToolGate` results retain structured `details.code`.
+| L3 outcome | `auto` + `autoOnBlock="block"` or unattended with `autoInHeadless=true` | `auto` + `autoOnBlock="prompt"` (attended) | `interactive` + `interactiveOnBlock="prompt"` | `interactive` + `interactiveOnBlock="block"` |
+|---|---|---|---|---|
+| `allow` | `ALLOW` | `ALLOW` | Direct one-time prompt; no model wait | `NEEDS_APPROVAL`; no model wait |
+| first `rewrite` | `REWRITE` | `REWRITE` | — | — |
+| repeated `rewrite` | `DENY` (`rewrite_limit`) | One-time uncached prompt | — | — |
+| `deny_offtask` / `deny_severe` | `DENY` | One-time uncached prompt; severe highlighted | — | — |
+| no valid verdict | `NEEDS_APPROVAL` | One-time uncached prompt | — | — |
 
-Switch at runtime from the TUI (or RPC client) — no restart needed, and the choice persists:
+L1 always returns `HARD_BLOCK`; L2 always executes without interruption. `auto + block` and unattended paths never open a dialog. Unattended sessions with `autoInHeadless=false` fail closed before model review. Protected-path writes are always uncacheable and fail closed unattended.
 
-```
-/smart-approve              # toggle interactive <-> auto
-/smart-approve auto         # switch to auto
-/smart-approve interactive  # switch to interactive
-/smart-approve status       # show mode, thresholds, coverage
-```
+A session tracks rewrite chains by normalized command. A command gets one rewrite before `rewrite_limit`; a ten-minute session window permits three rewrites total. Model `allow` resets that command's chain, and `session_shutdown` clears session state.
 
-`/smart-approve status` reports `proc-input=tracked` for shell/Python/JavaScript, `shell-only` when Eval coverage is disabled, and `false` when the host exposes no tracked `write proc://` path.
-
-The current mode is also shown as a persistent status-bar chip. The command writes only the changed keys back to `smart-approve.json` — every other user-edited field is preserved.
-
-Auto-mode decision rules:
-
-- A valid model verdict is required for an automatic decision: a parseable `risk` and/or `recommend`. `recommend: "deny"` blocks; `risk` at or above `autoBlockRisk` blocks; `risk=high` but `recommend=allow` blocks (the stricter signal wins — command text is untrusted input).
-- `autoOnBlock: "prompt"` applies only to foreground attended sessions. Model-block and no-verdict deny-tier escalations bypass all allow-list reads/writes and show only **Allow once / Deny**, so allowing the same command again requires another review.
-- Confirmation-required operations — protected-path writes, an unresolved working directory, unterminated heredocs, computed write targets, dynamic host-tool dispatch, external `%run`/`%load` sources — also follow the model verdict in auto mode with a UI: `allow` executes without a dialog, but a `block` verdict or no verdict at all still asks you (the dialog includes the model analysis when present). The model never gets an automatic veto over these operations and the user never loses the decision entry point; the final denial stays with you. Headless sessions keep the fail-closed behavior: these operations block before any model call.
-- No valid verdict (model chain failure, invalid answer, timeout, cancellation, or `llmAnalysis: false`): non-confirmation deny-tier operations block outright; everything else — including confirmation-required operations such as Bash commands with an unresolved working directory — is asked in a UI session and blocked without one. There is no regex fallback and no automatic allow.
-- Auto-mode approvals are **not** written to the allow-list (model verdicts can change; remembered approvals should stay human decisions).
-- Force-push to `main`/`master`/`production`/`prod`/`release`/`trunk` is a reviewed behavior, not a silent regex block. Hard-block rules always win.
-
-## Architecture
-
-Object-oriented, dependency-inverted; every concern is a class:
-
-```
-SmartApprove (orchestrator)
- ├─ ConfigStore          — config load + runtime update + selective write-back
- ├─ ModeManager          — runtime mode switching + status
- ├─ AllowList            — session + permanent decision memory
- ├─ AutoDecisionPolicy   — pure auto-mode verdict rules (thresholds; no fallback verdict)
- ├─ ApprovalFlow         — shared allow-list → model → user/auto decision flow
- ├─ ToolGate (abstract, template method) — hard-block + safe pass-through + delegation
- │    ├─ BashToolGate    — command analysis, cd-prefix cwd, native delegation
- │    └─ EvalToolGate    — code analysis (subprocess intent), native delegation
- ├─ EvalCodeBehaviorAnalyzer — static process and file-write intent checks
- └─ ProcInputGuard           — tracked OMP interactive service stdin
-```
-
-`ToolGate` defines the invariant gate flow (hard-block → safe pass-through → `ApprovalFlow` → delegate). `ApprovalFlow` owns remembered decisions, the headless policy, model analysis, the interactive dialog, and auto-mode decisions; protected-path writes use it directly. Each concrete gate implements three hooks — `analyze()` / `buildKey()` / `delegate()` — plus its schema and subject extraction. Adding a new covered tool means adding one subclass, not touching the pipeline. Collaborators are injected as narrow interfaces (`AllowListLike`, `ModelInvokerLike`, `LoggerLike`), so the branch matrix is unit-testable without a running host.
-
-## Model risk analysis: chat RPC and native decisions
-
-Chat models keep using one persistent `omp --mode rpc` child per session:
-
-- **One process, many prompts** — extension loading and process startup are paid once per host session.
-- **Per-attempt timeout and fallback** — each chat attempt is bounded by `analysisTimeoutMs`; the configured model is tried before `@tiny` → `@smol` → `@default`.
-- **Interruption and lifecycle** — the tool's `AbortSignal` cancels the active RPC prompt; the child is closed on `session_shutdown` and reaped after `rpcIdleTimeoutMs`.
-- **Quota waits (OMP only)** — the RPC child receives a private `--config` overlay with `retry.waitForUsageReset: false`, so it does not wait for the quota reset window. The user's global config remains unchanged; Pi receives no OMP-specific option.
-
-Registered native decision models bypass chat RPC. Pi uses `ctx.modelRegistry.classify()` for registered classifier models. OMP uses its model registry, credentials, resolved headers, and `@oh-my-pi/pi-ai` `createNativeJudge()` when those APIs are available (OMP 18.10+). Use an exact `provider/model-id` selector so the adapter can identify the model unambiguously.
-
-Both native APIs receive the session context, detected behavior labels, and the exact command or code as untrusted evidence. They return typed choices for risk (`low`/`medium`/`high`) and recommendation (`allow`/`deny`); auto mode passes valid results through `AutoDecisionPolicy`. Native results do not include chat summaries or details.
-
-For example, OMP 18.10+ can use `openrouter/openai/gpt-6-luna-decisions`. Pi requires a registered classifier model, such as `openai/gpt-6-luna` with `OPENAI_API_KEY` or OpenRouter's TypeSafe Jev classifier. Use the exact `provider/model-id` exposed by that host; Pi's current OpenRouter classifier catalog does not list the OpenAI Decisions model.
-
-If a selected native model is unavailable, returns invalid answers, times out, or is cancelled, analysis returns no verdict; it is not silently sent through a different chat model. In interactive mode the dialog says the model has no usable verdict and the user still decides. In auto mode, non-confirmation deny-tier operations block outright; the rest are asked in a UI session and blocked without one. `autoFallback` no longer changes this.
-
-The configured `analysisTimeoutMs` bounds each chat attempt and the complete native judgment attempt. `0` disables the plugin deadline; provider-level limits still apply.
-
-## Features
-
-### 1. Behavior-based detection (bash)
-
-Matches executable names, parsed arguments, and filesystem targets instead of searching arbitrary command text. Git messages, grep patterns, quoted output, and comments do not become dangerous commands merely because they contain a risk keyword.
-
-| Command | Behavior detected | How |
-|---|---|---|
-| `git push origin +main` | force-push | `+`refspec, not just `--force` |
-| `git push -f origin main` | force-push to protected branch | reviewed behavior (branch-aware) |
-| `git branch -d feature` | branch-delete | every local delete needs review: `-d` checks the branch's configured upstream, not `HEAD`, so `-c branch.<name>.remote`/`.merge` can make it discard commits `HEAD` cannot reach |
-| `git branch -D feature` | branch-delete | forced delete (`-D`, or `-d`/`--delete` with `-f`/`--force`) |
-| `git branch -r -d origin/feature` | branch-delete-remote | remote-tracking refs get their own label |
-| `git clean -fd` | git-clean | `--dry-run` excluded |
-| `git reset --hard` | hard-reset | `--hard` flag |
-| `git worktree remove` | worktree-remove | subcommand parsing |
-
-Command-specific checks preserve destructive Git, container, and filesystem rules. Narrow shell-syntax checks cover fork bombs and code piped to an interpreter; `$(...)`, backtick, and process-substitution bodies are analyzed separately as executable code.
-
-### 2. eval code analysis
-
-`EvalCodeBehaviorAnalyzer` scrubs comments before matching and removes string literals only for spawn-API detection; embedded command text is then inspected for launch and destructive-payload patterns:
-
-Static analysis decides what evidence to hand the model. When a target cannot be determined statically — a computed path, an unresolved working directory, `%run`/`%load`, or dynamic MCP dispatch — the cell is still reviewed; it is not auto-approved or skipped. In auto mode a valid `allow` verdict executes it; without a valid model verdict a UI session still asks the user (the deny-tier block does not apply to these confirmation-required cases) and a headless session blocks.
-
-- **JS/Bun**: ``Bun.$`…` ``, `Bun.spawn`, `Bun.spawnSync`, `Bun.shell`, `child_process` imports, and Node `exec`/`spawn` APIs
-- **Python**: `subprocess` (including `run`, `Popen`, `check_call`, and `check_output`), `asyncio.create_subprocess_*`, `os.system`/`os.popen`, `os.exec*`/`os.spawn*`, `os.fork`/`os.forkpty`, `os.posix_spawn*`, and `multiprocessing.Process` (including bare `Process` when multiprocessing is imported)
-- Literal executable arguments to `os.exec*`/`os.spawn*`/`os.posix_spawn*` are parsed for launch-head and interpreter-flag checks; computed executable targets remain a static-analysis limit.
-- Launch-head and interpreter-flag classification reuses the Bash command analyzer, including wrapper/quoting semantics; dangerous-argument matching remains Eval's separate joined-argument rule set.
-- When code shows actual process-spawn intent, launch executables and interpreter inline flags are checked on the parsed command head, while dangerous arguments are checked across the joined argument stream: high-risk executables (`osascript`, `sudo`, `ssh`, `scp`, `nc`/`netcat`/`ncat`, `socat`, `telnet`, `openssl`, `curl`, `wget`), interpreters with `-c`/`-e`/`-i`/`--eval`/`--command`, `rm -rf` variants, `chmod`/`chown`, `dd ... of=...`, and `/etc/passwd`/`/etc/shadow`/`/etc/sudoers` references hard-block. A safe executable with a high-risk-looking argument, such as `Bun.spawn(["echo", "ssh"])`, stays reviewable.
-- Python cells: `!cmd` and `var = !cmd` shell escapes plus `%%bash` count as spawn intent; their literal shell text (with backslash continuations folded as the runner does) goes through the same launch-head, dangerous-argument, and destructive-payload checks. `%%writefile` targets enter Eval write-path checks and its body is treated as file content, not shell text. `%cd` targets enter cwd checks in source order with `chdir`.
-- `%run` and `%load` execute external file source that cannot be inspected statically; they are routed to model review instead of claiming static coverage, and no remembered decision is offered because the file can change.
-- Literal `process.chdir`/`os.chdir`/`Dir.chdir`/`%cd` targets are resolved against the effective base; a target inside a sensitive system directory hard-blocks unless the session root contains it (the legacy outside-session exception). Lexical and canonical candidates cover symlinked `~/.ssh`/`~/.gnupg`. Computed chdir targets are not resolved; relative writes after a dynamic working directory require review, and such a cell does not offer a remembered decision.
-- A leading `cd <path>` inside `!cmd`/`%%bash` is resolved against the effective base cwd; sensitive targets hard-block. Unresolved expansion or a target that is not an existing directory leaves the shell cwd unknown and routes later relative operations to review; no remembered decision is offered. Later absolute sensitive targets are still checked.
-- Destructive payloads combined with spawn intent remain hard-blocked. A plain spawn such as `Bun.spawn(["ls"])` stays reviewable.
-- OMP package-manager magic cells (`%pip install`, `%bun add`) count as spawn intent and stay reviewable; their package specifiers are not scanned as shell commands.
-- Eval approvals offer session-allow only. OMP native kernel state, output truncation, cancellation, and cell results remain with the native Eval tool.
-
-### 3. Process-launch behavior analysis
-
-The Bash analyzer hard-blocks these launch shapes — no LLM review, no allow-list override:
-
-- high-risk executables (`osascript`, `sudo`, `ssh`, `scp`, `nc`/`netcat`/`ncat`, `socat`, `telnet`, `openssl`, `curl`, `wget`);
-- interpreters used with `-c`, `-e`, `-i`, `--eval`, or `--command`, while ordinary script launches such as `python3 app.py` and `bun run dev` stay uninterrupted;
-- `chmod`/`chown`, `rm -rf` variants (including `rm -r -f` and long forms), `dd ... of=...`, and sensitive working directories outside the session root;
-- `mkfs`, shutdown/reboot, raw block-device writes, root deletion, fork bombs, remote fetch-and-execute, and `/etc/passwd`/`/etc/shadow`/`/etc/sudoers` references.
-
-Force-push to a protected branch is reviewed by the model, distinct from these hard blocks. Eval subprocess code (including Python `!` escapes and `%%bash`) receives static process-intent, sensitive-working-directory, and destructive-payload checks. Reviewable operations use the model: interactive mode shows the analysis and lets the user decide; auto mode applies a valid verdict, blocks non-confirmation deny-tier operations when there is none, asks in a UI otherwise, and blocks headless without one.
-
-### 4. Protected paths and Eval file writes
-
-`write`, `edit`, `apply_patch`, and `ast_edit` tool calls are checked against configured glob patterns:
-
-- `.env`, `.env.*` (`.env.example` explicitly allowed)
-- `**/.ssh/**`, `**/.kube/config`, `**/.aws/credentials`
-- `**/.git-credentials`, `**/.netrc`, `**/.npmrc`, `**/.pypirc`
-- `**/id_rsa`, `**/id_ed25519`, `**/*.pem`, `**/*.key`, `**/*.p12`, `**/*.kdbx`
-- `**/auth.json`, `**/.config/gh/hosts.yml`, `**/.config/gcloud/**`
-
-Matching is **symlink-aware** for file paths. `apply_patch` targets are extracted from patch headers; `edit` uses the host's derived `path`/`paths`; `ast_edit` checks explicit `paths` before its staged preview.
-
-OMP Eval's `write(path, content)` helper writes directly from the retained runtime and does not emit a `write` tool call. Smart Approve checks literal targets for `write`, `Bun.write`, `writeFile`, and `open(..., "w"/"a"/"x")`. A protected literal target goes through the same review flow as file tools: model analysis first, then the interactive dialog or a valid auto verdict. A computed target is also reviewed, not automatically allowed; headless calls are blocked before analysis.
-- OMP Eval's `tool.write({ path, content })` object form checks literal filesystem paths against protected-path rules. `agent://`, `xd://`, and `out://` targets are not filesystem paths; `xd://` host-tool invocations are reviewable and go through model analysis. Computed/unknown targets or unsupported object shapes are still reviewed rather than skipped. `proc://` writes are reviewed as unresolved non-file targets, except for the verified Task Group pool-cancel form.
-- Eval MCP calls are reviewed before the cell runs: direct `tool.mcp__<name>(...)` (JS and Python, including a static computed member such as `tool["mcp__x"]`), `mcp.evalNamespaces` globals such as `server.method(...)`, and static `tool.write({ path: "xd://mcp__..." })` dispatches. Statically identified MCP calls are deny-tier and go through model analysis; without a valid verdict they block outright. A tool or namespace member that cannot be resolved statically (`tool[name]`, `server[method]`) or a direct host bridge call (`__omp_call_tool__`, `_bridge_call`) is also routed to review as confirmation-required: in auto mode with a UI an `allow` verdict executes while a `block` verdict or no verdict asks you; headless calls are blocked before analysis.
-
-### 5. Decision memory
-
-The interactive dialog puts **Allow once** first and focuses it by default. Ordinary cacheable operations also offer session and permanent choices; Eval, inline interpreters, privileged execution, confirmation-required operations, and model-block/deny-tier escalations offer only **Allow once / Deny**.
-
-| Option | Storage | Lifetime |
-|---|---|---|
-| Allow once | — | One execution; no allow-list read or write for non-cacheable operations |
-| Allow for this session | In-memory `Set<string>` | Cleared on restart |
-| Always allow | `~/.omp/agent/smart-approve-allow.json` | Persists across restarts |
-| Deny | — | Blocks the operation |
-
-Keys are scoped to `profile + tool + normalized-content + cwd`, so another project or permission profile cannot inherit the grant. The profile comes from `OMP_PROFILE`, `PI_PROFILE`, or the Orca source agent directory (default: `default`). Standard profile directories map to their profile name; custom source directories use a unique `dir:<canonicalPath>` identity. Permanent grants are merged under an inter-process lock and atomically replaced while preserving the existing file mode (new files default to `0600`). Dialog cancellation, timeout, and exceptions fail closed. When the UI doesn't support `select`, the dialog degrades to a simple two-way `confirm`.
-
-Remembered decisions are checked before model analysis; hard blocks always win over them. Operations whose actual target depends on runtime state (an unresolved working directory, a dynamically dispatched host tool, a write target that cannot be resolved statically, or `%run`/`%load` source that can change) are still reviewed but do not offer a remembered decision, and existing remembered entries do not cover them.
-
-### 6. Hard-block behaviors
-
-Always hard-blocked — no LLM review, no dialog, no allow-list override. Bash rules apply to command text; Eval launch/payload rules apply when process-spawn intent is detected.
-
-- Approval-control self-writes: `smart-approve.json`, `smart-approve-allow.json`, `tg-approval-deliver.py`, `tg-approval-lookup.py`, `*approval-ledger*`, and `~/.orca/**`; direct file tools, Bash modifications/redirections, Eval writes, and symlink aliases are blocked before review
-- High-risk executables (`osascript`, `sudo`, `ssh`, `scp`, `nc`/`netcat`/`ncat`, `socat`, `telnet`, `openssl`, `curl`, `wget`)
-- Interpreters invoked with inline-code flags (`-c`, `-e`, `-i`, `--eval`, `--command`)
-- Recursive force delete (`rm -rf` variants, including `rm -r -f` and long forms)
-- `chmod` / `chown` permission changes and `dd ... of=...` writes
-- Sensitive working directories outside the session root (`/etc`, `/usr`, `/var`, `/bin`, `/sbin`, `/boot`, `/Library`, `/System`, `/private`, `~/.ssh`, `~/.gnupg`)
-- Delete root path (`rm -rf /`), delete home directory (`rm -rf ~`)
-- Fork bombs
-- Remote fetch-and-execute (`curl|sh`)
-- References to `/etc/passwd`, `/etc/shadow`, or `/etc/sudoers` (Bash always; Eval when process-spawn intent is detected), and writes to `/etc/passwd`, `/etc/shadow`, `/etc/sudoers`, `/etc/hosts` (Bash, Eval, and file tools)
-- Writes to raw block devices (`/dev/sd*`, `/dev/nvme*`, …) through Bash, Eval, and file tools
-- Disk format (`mkfs`, `dd` to block device)
-- Shutdown / reboot
-- eval: subprocess intent (including `!cmd` and `%%bash`) combined with any recognized high-risk launch target, dangerous argument, or destructive payload above
-- eval: literal `chdir`/`%cd` or leading shell `cd` in `!cmd`/`%%bash` into a sensitive system directory; relative targets must also resolve outside the session root
-
-Protected-branch force-push is reviewed by the model, not hard-blocked.
-
-### 7. Native execution and result preservation
-
-The extension never executes shell commands or Eval cells itself. OMP's same-name wrappers use `ctx.invokeTool()` to call the native tool and return its result unchanged. Pi keeps the native tool registered; after the `tool_call` gate allows the operation, the host executes it normally.
-
-- **Shell path resolution** — no ENOENT from missing PATH in worker processes
-- **PTY support** — interactive commands work when the native tool uses PTY
-- **Env hardening** — `PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, etc.
-- **Output truncation** — head/tail windows with artifact spill
-- **Retained eval kernels** — code still sees persistent state, `reset` still works
-- **Cross-platform** — no hardcoded binary paths
-
-## Known boundaries (honest scope)
-
-- Detection is static and pattern-based, not a sandbox or complete filesystem interception. Bash parses command positions and common launch wrappers (`env`, `command`, `nohup`, `timeout`, `xargs`, `find -exec`), but shell indirection (variables, aliases, scripts that construct commands) is not interpreted. Eval launch and payload checks require recognized spawn APIs or Python shell magics; `chdir`/`%cd` checks use literal targets and literal leading shell `cd` targets. Obfuscated imports, computed process names, native bindings, and alternate filesystem APIs cannot be fully classified.
-- Eval checks the submitted cell, not the full retained kernel state. A helper defined in an earlier cell can call an MCP tool, bind a dynamic dispatcher, perform a process launch, or write without repeating the visible API in the current cell. `%run`/`%load` are routed to review because their source is not inspected, and no remembered decision is offered; retained-kernel state is not introspected, so this is not a sandbox.
-- MCP namespace recognition depends on the live host tool inventory exposing `mcpServerName` (OMP does while connected, including when `mcp.evalNamespaces` hides the server's top-level tools). If the inventory is unavailable, direct `tool.mcp__*` still matches the MCP prefix, but a non-prefixed namespace global cannot be attributed; a dynamic `tool[...]` dispatch is still routed to review. Globals that OMP renamed on a collision (for example `github_mcp`) are not reconstructed from the server name.
-- Eval MCP detection follows the submitted source text. Exotic indirection such as `globalThis["tool"]`, `getattr(tool, name)`, passing `tool` to a helper, or aliasing a namespace through another object is not classified. The gate is not a sandbox; review the cell rather than relying on a claim of complete MCP coverage.
-- Proc-service cwd is inferred from literal `cd`/`chdir` input after a successful `write proc://` result. OMP reports that input was sent, not whether a conditional or failing command changed cwd; indirect changes can desynchronize the inferred path. Unknown cwd is routed to review as confirmation-required; without a valid verdict it still asks in a UI session (the deny-tier block does not apply) and blocks headless.
-- Eval code runs in a retained kernel, but the host resets the runner working directory to the session cwd before each cell, so a `chdir` does not carry into later cells. Literal `chdir`/`%cd` operations are resolved in source order for the hard-block check; computed targets are not resolved against the live runtime directory. A leading shell `cd` inside `!cmd`/`%%bash` is resolved against the effective base cwd. Same-cell dynamic `chdir` with relative writes remains review-worthy rather than statically classified. This is a gate on each submitted snippet, not live filesystem interception.
-- Python `%%writefile` targets are checked, but its body is file content, not shell code. A shell `cd` target that cannot be resolved before execution (for example, a symlink created earlier in the same input) requires review rather than a no-override hard block.
-- Bash hard-blocks file operands for `/etc/passwd`, `/etc/shadow`, and `/etc/sudoers`, including reads. Grep/rg patterns, sed/awk programs, and Git messages/search terms count as data.
-- Eval hard-blocks those references only when code shows spawn intent. Other system files do not all share that rule.
-- OMP TUI `!`/`!!` shell commands (`user_bash`) and RPC `bash` are separate session-level execution paths, not registry `tool_call` invocations. Smart Approve covers model-facing Bash tool calls; these user-owned shell entrypoints are not gated by this extension.
-- OMP proc stdin protection covers only interactive shell/Python/JavaScript services started through Smart Approve in the same workspace. When `coverage.eval` is false, only shell input is gated. Other process types, services started before the extension, and detached services after a host restart are not tracked; their stdin passes through unchanged.
-- `ast_edit` path protection checks explicit paths. Directory/glob expansion is owned by OMP and is not expanded by this extension; broad scopes can include protected files. The later `xd://resolve` request does not expose its resolved target list.
-- OMP's protected-path and proc-stdin guards still run on `tool_call` events; a later extension that rewrites those inputs can change them after Smart Approve's check. Load Smart Approve after any extension that rewrites file or proc inputs. The OMP Bash/Eval wrappers recheck the effective final parameters after tool-call handlers.
-- Pi runs `tool_call` handlers in extension load order and mutates `event.input` in place; its Bash/Eval gates are load-order-sensitive. Load Smart Approve after extensions that rewrite Bash/Eval input; a later mutating handler can otherwise change arguments after approval.
-- OMP `ctx.invokeTool()` exists only when a same-name native built-in is available. If a host advertises the wrapper but does not provide that public delegate, Smart Approve returns a delegation error rather than using a non-native execution fallback.
-- This extension does not shadow top-level MCP tools, `github`, `debug`, `browser`, or `computer`. It covers MCP only when reached from an Eval cell (direct `tool.mcp__*`, MCP namespace globals, static `xd://` device writes); direct calls to those tools outside Eval keep their own host approval policy. `debug` has a native approval prompt available (`tools.approval.debug: prompt`); recommend the same for any other tool you want gated natively.
-- Permanent allow-list entries predate rule upgrades; hard-blocks always win over them.
-
-## Install
-
-```sh
-npm install smart-approve
-```
-
-Then configure OMP to load the extension:
-
-```yaml
-# ~/.omp/agent/config.yml   (or ~/.pi/agent/config.yml for pi-agent)
-extensions:
-  - smart-approve
-tools:
-  approvalMode: yolo
-```
-
-- `tools.approvalMode: yolo` — auto-approve safe operations; this extension is the sole gate for dangerous ones
-- `extensions: [smart-approve]` — load the extension from `node_modules`
-
-OMP wraps Bash/Eval by name and delegates to their native implementations; Pi keeps its native tools and authorizes them before execution. Restart the host after installing or editing.
+Tool results distinguish `HARD_BLOCK`, `REWRITE`, `DENY`, and `NEEDS_APPROVAL` in `details.code`; `tool_call` reasons use the corresponding `[CODE]` prefix. `NEEDS_APPROVAL` includes orchestration-ask guidance rather than external-paste instructions.
 
 ## Configuration
 
-Config lives at `~/.omp/agent/smart-approve.json` (or `~/.pi/agent/smart-approve.json` on pi-agent). All fields are optional — defaults apply when missing:
-
 ```json
 {
-  "enabled": true,
-  "mode": "interactive",
-  "autoBlockRisk": "high",
+  "mode": "auto",
   "autoOnBlock": "block",
+  "interactiveOnBlock": "prompt",
   "autoInHeadless": false,
-  "coverage": { "eval": true },
-  "protectedPaths": [
-    ".env", ".env.*", "!.env.example",
-    "**/.ssh/**", "**/.kube/config", "**/.aws/credentials",
-    "**/*.pem", "**/*.key", "**/*.p12", "**/*.kdbx",
-    "**/id_rsa", "**/id_ed25519", "**/auth.json"
-  ],
-  "llmAnalysis": true,
-  "rememberDecisions": true,
-  "contextMaxChars": 3000,
-  "analysisTimeoutMs": 30000,
-  "rpcIdleTimeoutMs": 600000,
+  "strictPaths": ["/data/sre-bsj"],
+  "protectedPaths": [".env", ".env.*", "!.env.example", "**/.git/config", "**/.git/hooks/**"],
   "model": "@tiny",
-  "autoAllowBehaviors": [
-    "git-rebase",
-    "git-commit-amend",
-    "git-branch-delete",
-    "git-tag-delete",
-    "git-remote-rm",
-    "git-submodule-deinit",
-    "git-worktree-remove",
-    "git-notes-remove",
-    "git-update-ref-delete",
-    "git-config-global"
-  ]
+  "analysisTimeoutMs": 10000
 }
 ```
 
-The legacy `coverage.hub` key is ignored. `autoFallback` is a legacy key: it is accepted and preserved for compatibility, but it no longer affects decisions. Without a usable model verdict, non-confirmation deny-tier operations block outright; the rest are asked in a UI session and blocked without one. No configuration migration is required.
+Defaults: `mode="interactive"`, `autoOnBlock="block"`, `interactiveOnBlock="prompt"`, and `analysisTimeoutMs=10000`. Set `SMART_APPROVE_MODE=auto|interactive` to override the file mode for a process. A timeout of `0` disables the plugin deadline; provider limits still apply. RPC queue wait counts toward the same total timeout, with a 1.5-second abort grace.
 
-| Field | Default | Description |
-|---|---|---|
-| `enabled` | `true` | Master switch |
-| `mode` | `"interactive"` | `"interactive"` (model recommendation + dialog) or `"auto"` (valid model verdict decides; `autoOnBlock` controls attended block fallback). Switchable at runtime via `/smart-approve` |
-| `autoBlockRisk` | `"high"` | Auto mode: a valid model verdict with risk at or above this level blocks (`"high"` or `"medium"`) |
-| `autoOnBlock` | `"block"` | Auto mode: `"prompt"` turns model blocks and no-verdict deny-tier blocks into one-time attended dialogs; `"block"` preserves automatic blocking |
-| `autoInHeadless` | `false` | Auto mode in headless/subagent sessions: a valid model verdict may decide. With no valid verdict, the operation is blocked |
-| `coverage.eval` | `true` | Enable Eval analysis when the host exposes an Eval tool |
-| `protectedPaths` | 20+ built-in patterns | Glob patterns checked for write/edit/apply_patch/ast_edit and literal Eval helper writes. A match enters the normal review flow; system-sensitive files/devices remain hard-blocked even when empty |
-| `llmAnalysis` | `true` | Whether to invoke the model for risk analysis; `false` = static rules only. Reviewable operations then have no model verdict: non-confirmation deny-tier operations block outright; the rest are asked in a UI session and blocked without one |
-| `rememberDecisions` | `true` | Whether to offer remember options in the dialog |
-| `contextMaxChars` | `3000` | Max chars of session context to feed the model |
-| `analysisTimeoutMs` | `30000` | Chat: timeout per RPC attempt. Native decision: deadline for the whole analysis, including model-header resolution. `0` disables the plugin timeout; provider limits still apply |
-| `rpcIdleTimeoutMs` | `600000` | Idle lifetime of the persistent RPC child in ms; `0` = keep alive until session end |
-| `model` | `@tiny` | Chat role alias/provider/id, or a fully qualified registered Pi classifier / OMP native-judgment model |
-| `autoAllowBehaviors` | `[]` | Behavior ids removed from detection results; commands that only match these pass with no dialog and no LLM call, in both interactive and auto modes. Hard-block, deny-tier, and `shutdown-reboot` ids are ignored |
+Legacy `autoBlockRisk`, `autoAllowBehaviors`, and `autoFallback` keys are parsed and preserved on write but ignored. Loading them logs one deprecation message at most.
 
-### Auto-allow behaviors (routine operations)
+Runtime switching is session-local by default:
 
-The behavior tier intentionally casts a wide net: routine operations such as `git rebase`, `git commit --amend`, `git branch -D`, `git tag -d`, `git remote rm`, `git submodule deinit`, `git worktree remove`, `git notes remove`, `git update-ref -d`, and `git config --global` all trigger a review. The exact-match allow-list cannot express "always skip this class of operation", so `autoAllowBehaviors` filters by behavior id instead:
-
-```json
-{
-  "autoAllowBehaviors": ["git-rebase", "git-commit-amend", "git-config-global"]
-}
+```text
+/smart-approve
+/smart-approve auto
+/smart-approve interactive
+/smart-approve status
 ```
 
-- Listed ids are removed from the detected set **before** labels, hard-block, and deny tier are computed. A command whose detections are all whitelisted passes through with zero interruption (no dialog, no LLM call).
-- Any behavior not in the list still goes through the normal gate. `git rebase main; rm -rf build` with `git-rebase` whitelisted still hard-blocks on `recursive-force-delete`; `git rebase main; git push --force origin main` still hits deny tier on `git-force-push-protected`.
-- Hard-block ids (for example `high-risk-executable` for `sudo`) can technically be listed too — filtering happens before tier computation, so listing one unblocks it. Only list behaviors you genuinely want to skip.
-- `sensitive-working-directory` is added after this filter and remains an absolute hard block.
+## Protected and approval-control paths
 
-Valid ids (the keys of the behavior catalog):
+Default protected globs include common credential files, `.git/config`, and `.git/hooks/**`. `protectedPaths` also covers direct file tools and Eval writes; these operations never use remembered approvals and block unattended.
 
-| Area | Behavior ids |
-|---|---|
-| Filesystem | `recursive-force-delete`, `delete-root`, `delete-sys-dir`, `delete-home`, `mv-sys-dir`, `cp-root` |
-| System | `write-sensitive-file`, `write-block-device`, `chmod-sys-dir`, `shutdown-reboot`, `disk-format`, `mount-block-device`, `force-kill`, `dd-write`, `sensitive-file-reference`, `sensitive-working-directory` |
-| Execution | `fork-bomb`, `remote-fetch-exec`, `high-risk-executable`, `interpreter-inline-execution`, `permission-change`, `pkg-global-uninstall` |
-| Git | `git-force-push`, `git-force-push-protected`, `git-push-delete`, `git-push-colon-ref`, `git-hard-reset`, `git-clean`, `git-branch-delete`, `git-tag-delete`, `git-stash-clear`, `git-stash-drop`, `git-reflog-expire`, `git-gc-prune`, `git-filter-branch`, `git-filter-repo`, `git-commit-amend`, `git-rebase`, `git-remote-rm`, `git-submodule-deinit`, `git-worktree-remove`, `git-update-ref-delete`, `git-checkout-discard`, `git-restore-discard`, `git-config-global`, `git-notes-remove` |
-| Containers | `docker-destroy`, `kubectl-delete` |
+Approval-control writes are always L1: `smart-approve*.json`, plugin directories under `~/.omp/plugins` and `~/.pi/plugins`, profile-level Smart Approve configs, `~/.orca/**`, `tg-approval-*.py`, and approval ledgers. Source trees such as `/data/repos/**` are not blocked by this rule.
 
-The example config above lists the recommended routine-ops set; the genuinely destructive ids (`recursive-force-delete`, `git-hard-reset`, `git-clean`, `git-stash-drop`/`git-stash-clear`, `git-force-push*`, `git-push-delete`, `docker-destroy`, `kubectl-delete`, `force-kill`, system-path writes) stay gated.
+## Model transport and context
 
-## Allow-list (decision memory)
+Pi uses registered classifiers through `ctx.modelRegistry.classify()`. OMP uses registry credentials and `createNativeJudge()` when available; both ask exactly one `verdict` choice question. Other models use one persistent host RPC child, with one controlled JSON attempt rather than an alias fallback chain.
 
-Permanent allow entries are stored at `~/.omp/agent/smart-approve-allow.json`:
+Session context contains the first user message and up to three recent user messages, with newest-instruction budget priority. Tool and tool-result blocks are excluded. At most one assistant excerpt is included, code-block stripped and capped at 400 characters as non-authoritative background.
 
-```json
-{
-  "permanent": [
-    {
-      "tool": "bash",
-      "key": "git push origin main",
-      "cwd": "/home/user/myproject",
-      "timestamp": "2026-07-23T05:00:00.000Z"
-    }
-  ]
-}
+## Development
+
+```sh
+bun install
+bun run typecheck
+bun test
+bun run build
 ```
 
-Session allows are in-memory only, cleared on restart. You can edit or delete this file to revoke remembered decisions.
+Read-only sanitized replay (emits aggregate counts only, never source commands):
 
-## Extension API surface used
-
-| API | Purpose |
-|---|---|
-| `pi.registerTool({ name, parameters, execute })` | OMP same-name Bash/Eval wrappers, registered after runtime initialization and using native schemas |
-| `pi.getAllTools()` | Runtime capability discovery from `session_start`; action methods are unavailable during factory loading |
-| `pi.zod` | Injected zod module for tool parameter schemas |
-| `ctx.invokeTool(params, opts)` | OMP same-name native delegation; keeps native Bash/Eval results and lifecycle |
-| `child_process.spawn(hostBin, ["--mode", "rpc", ...])` | Persistent RPC child for chat-model risk analysis |
-| `ctx.modelRegistry.classify()` | Pi classifier lookup, credentials, and typed classification |
-| `@oh-my-pi/pi-ai.createNativeJudge()` | OMP native judgment transport, loaded only when supported |
-| `pi.on("tool_call", handler)` | Pi Bash/Eval gates; OMP protected-path/proc-input checks and final input rewrites for native wrappers |
-| `pi.on("session_start" / "session_shutdown")` | Status chip / RPC child cleanup |
-| `pi.registerCommand("smart-approve", …)` | Runtime mode switching + status |
-| `ctx.hasUI` | Detect headless/subagent context |
-| `ctx.sessionManager.getBranch()` / `getEntries()` | Gather session context for LLM review |
-| `ctx.ui.setStatus / notify / confirm / select` | Status, notifications, dialogs |
-| `return { block: true, reason }` | Block contract for `tool_call` handlers |
-
-## Project layout
-
-```
-smart-approve/
-├── README.md
-├── package.json          ← omp.extensions / pi.extensions manifest
-├── LICENSE               ← MIT
-├── src/
-│   ├── index.ts          ← SmartApprove orchestrator: wiring + commands + protected-path/proc hooks
-│   ├── approval.ts       ← ApprovalFlow (allow-list → model → user/auto decision)
-│   ├── gate.ts           ← ToolGate (hard-block + ApprovalFlow + delegation) + dep contracts
-│   ├── bash-tool.ts      ← OMP BashToolGate wrapper; Pi uses native tool_call gate
-│   ├── eval-tool.ts      ← OMP EvalToolGate wrapper; Pi uses native tool_call gate
-│   ├── policy.ts         ← AutoDecisionPolicy (auto-mode verdict rules; no fallback)
-│   ├── mode-manager.ts   ← ModeManager (runtime switching + status)
-│   ├── behaviors.ts      ← bash behavior catalog (hard/review rules) + git parser
-│   ├── eval-analyzer.ts  ← EvalCodeBehaviorAnalyzer (subprocess intent)
-│   ├── proc-input-guard.ts ← tracked interactive OMP process stdin
-│   ├── types.ts          ← ExtensionAPI, ToolDefinition, DangerAnalysis, …
-│   ├── host.ts           ← HostResolver + ModelInvoker (chat/native routing)
-│   ├── native-decision-adapter.ts  ← selector + shared timeout/cancellation lifecycle
-│   ├── native-decision-protocol.ts ← host-neutral state, questions, and answer mapping
-│   ├── omp-native-judge-adapter.ts ← OMP registry/auth + native Judgment API
-│   ├── pi-classifier-adapter.ts    ← Pi classifier registry adapter
-│   ├── paths.ts          ← ProtectedPathMatcher (symlink-aware)
-│   ├── config.ts         ← ConfigStore (load / update / persist)
-│   ├── allowlist.ts      ← AllowList (session + permanent)
-│   ├── context.ts        ← SessionContextGatherer
-│   ├── dialog.ts         ← confirmWithRemember + formatAnalysis
-│   ├── i18n.ts           ← locale detection + bilingual strings (zh/en)
-│   ├── logger.ts         ← Logger (+ LoggerLike contract)
-│   ├── *.test.ts         ← unit tests (bun test src)
-│   └── utils/
-│       └── rotating-log.ts
-└── dist/
-    └── index.js          ← bundled output (OMP AI module stays external)
+```sh
+bun run scripts/offline-replay.ts
 ```
 
-### Runtime artifacts
-
-```
-~/.omp/agent/smart-approve.json          — config (user-editable; mode toggles persist here)
-~/.omp/agent/smart-approve-allow.json    — permanent allow-list (auto-maintained)
-~/.omp/logs/smart-approve.log            — diagnostic log
-```
-
-## License
-
-MIT
+The replay scans complete, provably untruncated subjects in `~/.omp/logs/smart-approve.log` and `smart-approve.1.log`, checks all 11 L1 rules and strict-path self-lock elimination, and runs explicitly authorized L3 fixtures without network or model calls.

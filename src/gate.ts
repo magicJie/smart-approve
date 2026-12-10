@@ -152,7 +152,7 @@ export abstract class ToolGate {
             type: "text",
             text: `Blocked: ${label}\n${t.decisionSourceHardBlock}\n${subjectLabel}: ${subject}`,
           }],
-          details: { blocked: true, reason: label },
+          details: { blocked: true, code: "HARD_BLOCK", reason: label },
           isError: true,
         },
       };
@@ -181,15 +181,8 @@ export abstract class ToolGate {
         cwd: effectiveCwd,
         analysisCwd: this.analysisCwd(params, ctx),
         rememberScope: this.rememberScope,
-        cacheable: this.toolName !== "eval" &&
-          analysis.requiresConfirmation !== true &&
-          !analysis.behaviors.some((behavior) =>
-            behavior === "interpreter-inline-execution" ||
-            behavior === "eval" ||
-            behavior === "privileged-exec"
-          ),
+        cacheable: this.toolName !== "eval" && analysis.requiresConfirmation !== true,
         requiresConfirmation: analysis.requiresConfirmation === true,
-        denyTier: analysis.denyTier,
       },
       ctx,
       signal,

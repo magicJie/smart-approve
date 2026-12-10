@@ -1653,9 +1653,11 @@ export class EvalCodeBehaviorAnalyzer {
     const { cwdOperations } = collectEvalWriteTargets(source, language);
     let currentCwd = base;
     let sensitiveCwd = false;
-    let innerHardBlocked = false;
-    let innerRequiresConfirmation = false;
-    let innerDenyTier = false;
+    let innerHardBlocked = hasProcessSpawn && (
+      /\bsocat\b[^\n]*\bexec:/i.test(launchView) ||
+      /\b(?:nc|ncat|netcat)\b[^\n]*\s-(?:e|c)(?:\s|$)/.test(launchView)
+    );
+    if (innerHardBlocked) found.add("reverse-shell-pivot");
     let shellPivot = false;
     const mergeInner = (inner: DangerAnalysis): void => {
       for (const behavior of inner.behaviors) {
@@ -1663,8 +1665,6 @@ export class EvalCodeBehaviorAnalyzer {
         found.add(behavior);
       }
       if (inner.hardBlocked) innerHardBlocked = true;
-      if (inner.requiresConfirmation) innerRequiresConfirmation = true;
-      if (inner.denyTier) innerDenyTier = true;
       if (inner.behaviors.includes("high-risk-shell-pivot")) shellPivot = true;
     };
 
@@ -1756,11 +1756,6 @@ export class EvalCodeBehaviorAnalyzer {
       DANGEROUS_ARGUMENT_PATTERNS.some((pattern) => pattern.test(launchView));
     if (riskyLaunch || riskyArguments) found.add("eval-risky-process");
 
-    const requiresConfirmation =
-      shellUnresolvedCwd ||
-      pythonScan?.externalSource === true ||
-      innerRequiresConfirmation ||
-      found.has("eval-dynamic-host-tool-invocation");
     if (pythonScan?.externalSource) found.add("eval-external-source");
 
     // Sensitive cwd transitions are reviewable (DESIGN §3.1), not hard stops;
@@ -1773,10 +1768,6 @@ export class EvalCodeBehaviorAnalyzer {
       behaviors,
       labels,
       hardBlocked,
-      // A statically identified MCP call has no regex-level safe/unsafe verdict.
-      // When no model verdict is available, auto mode must not infer safety.
-      // Inner spawn deny-tier verdicts also survive the eval hop (B2).
-      denyTier: found.has("eval-mcp-tool-invocation") || (!hardBlocked && innerDenyTier),
     };
     // `%run` reads a file whose contents can change, an unresolved shell cwd
     // can make the same source target different paths, and a dynamic host-tool
@@ -1785,9 +1776,6 @@ export class EvalCodeBehaviorAnalyzer {
     const memoryEligible = !shellUnresolvedCwd &&
       pythonScan?.externalSource !== true &&
       !found.has("eval-dynamic-host-tool-invocation");
-    const result = requiresConfirmation
-      ? { ...analysis, requiresConfirmation: true }
-      : analysis;
-    return memoryEligible ? result : { ...result, memoryEligible: false };
+    return memoryEligible ? analysis : { ...analysis, memoryEligible: false };
   }
 }

@@ -218,10 +218,6 @@ export interface DangerAnalysis {
   behaviors: string[];
   /** Localized labels for display. */
   labels: { en: string; zh: string }[];
-  /** True if any matched behavior is in the regex-confident deny tier.  In
-   *  auto mode with no usable model verdict this fails closed — except for
-   *  confirmation-required operations, which fall back to the user. */
-  denyTier: boolean;
   /** True if any matched behavior is in the hard-block set. */
   hardBlocked: boolean;
   /** Confirmation-required operation: remembered decisions never apply and

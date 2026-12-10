@@ -341,7 +341,6 @@ export function analyzeCommand(command: string, options: AnalyzeOptions = {}): D
     behaviors,
     labels: behaviors.map(labelForBehavior),
     hardBlocked,
-    denyTier: false,
     requiresConfirmation: false,
     memoryEligible: true,
     ...(strictPathHint && !hardBlocked && !isFastAllow(source) ? { evidence: { strictPathHint: true } } : {}),
