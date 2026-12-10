@@ -9,7 +9,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { configureAutoAllow } from "./behaviors";
 import type { LoggerLike } from "./logger";
 import { DEFAULT_PROTECTED_PATHS } from "./paths";
 
@@ -183,9 +182,7 @@ export class ConfigStore {
   }
 
   private load(): SmartApproveConfig {
-    const config = this.loadMerged();
-    configureAutoAllow(config.autoAllowBehaviors);
-    return config;
+    return this.loadMerged();
   }
 
   private loadMerged(): SmartApproveConfig {

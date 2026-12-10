@@ -9,7 +9,7 @@
  * retained kernels, output truncation and cancellation semantics.
  */
 import * as path from "node:path";
-import { isSelfPrivilegeWriteTarget, resolveFilesystemPathCandidates } from "./paths.ts";
+import { isSelfPrivilegeWriteTarget, resolveFilesystemPathCandidates, semanticPathCandidates } from "./paths.ts";
 
 import type { ExtensionCtx, AgentToolResult, HostToolInfo, ZodLike } from "./types";
 import { canAskUser } from "./approval.ts";
@@ -184,11 +184,18 @@ export class EvalToolGate extends ToolGate {
           isSelfPrivilegeWriteTarget(candidate, unresolvedCwd ? sessionCwd : cwd)
         )
       ) {
-        behaviors.add("self-privilege-write");
+        behaviors.add("self-privilege-tamper");
+        hardBlocked = true;
+      } else if (!dynamicWrite && this.deps.config.strictPaths.some((root) => {
+        const roots = semanticPathCandidates(root, sessionCwd);
+        return candidates.some((candidate) => roots.some((strictRoot) =>
+          candidate === strictRoot || candidate.startsWith(`${strictRoot}/`)));
+      })) {
+        behaviors.add("strict-path-write");
         hardBlocked = true;
       } else if (
         normalizedCandidates.some((normalized) =>
-          /^(?:\/private)?\/etc\/(?:passwd|shadow|sudoers|hosts)(?:$|[./])/i.test(normalized) ||
+          /^(?:\/private)?\/etc\/(?:passwd|shadow|gshadow|sudoers|hosts)(?:$|[./])|^\/(?:proc|sys)\//i.test(normalized) ||
           /^\/dev\/(?:sd[a-z]\d*|nvme\d+(?:n\d+)?(?:p\d+)?|disk\d+(?:s\d+)?|hd[a-z]\d*|vd[a-z]\d*|xvd[a-z]\d*|mmcblk\d+(?:p\d+)?|mapper\/[^/]+|md\d+|sg\d+|st\d+|nst\d+)$/i.test(normalized)
         )
       ) {
@@ -226,8 +233,11 @@ export class EvalToolGate extends ToolGate {
         "Eval 代码切换到敏感工作目录",
       ));
     }
-    if (behaviors.has("self-privilege-write")) {
-      labels.push(labelForBehavior("self-privilege-write"));
+    if (behaviors.has("self-privilege-tamper")) {
+      labels.push(labelForBehavior("self-privilege-tamper"));
+    }
+    if (behaviors.has("strict-path-write")) {
+      labels.push(labelForBehavior("strict-path-write"));
     }
     if (behaviors.has("eval-protected-file-write")) {
       labels.push(makeLabel("Writes a protected file from Eval code", "Eval 代码写入受保护文件"));

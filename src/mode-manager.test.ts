@@ -9,7 +9,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { ConfigStore } from "./config.ts";
-import { analyzeCommand, configureAutoAllow } from "./behaviors.ts";
 import { ModeManager, type CoverageSummary } from "./mode-manager.ts";
 import type { LoggerLike } from "./logger.ts";
 
@@ -142,7 +141,7 @@ test("autoOnBlock defaults to block and prompt is parsed and persisted", () => {
   }
 });
 
-test("autoAllowBehaviors parses string arrays and applies to the analyzer", () => {
+test("autoAllowBehaviors parses as a legacy ignored key", () => {
   const dir = tempDir();
   fs.writeFileSync(
     path.join(dir, "smart-approve.json"),
@@ -152,10 +151,7 @@ test("autoAllowBehaviors parses string arrays and applies to the analyzer", () =
   try {
     const store = new ConfigStore(silentLogger, dir);
     assert.deepEqual(store.config.autoAllowBehaviors, ["git-rebase", "git-commit-amend"]);
-    assert.deepEqual(analyzeCommand("git rebase main").behaviors, []);
-    assert.deepEqual(analyzeCommand("git reset --hard HEAD~1").behaviors, ["git-hard-reset"]);
   } finally {
-    configureAutoAllow([]);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

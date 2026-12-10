@@ -472,7 +472,10 @@ export class BashToolGate extends ToolGate {
     const analysisCwd = resolveRequestedCwd(requestedCwd, sessionBase);
     const analysis = leadingUnresolved || isUnresolvedCwd(analysisCwd)
       ? analyzeCommand(subject)
-      : analyzeBashOperation(subject, analysisCwd, sessionCwd, { hasUI: canAskUser(ctx) });
+      : analyzeBashOperation(subject, analysisCwd, sessionCwd, {
+        hasUI: canAskUser(ctx),
+        strictPaths: this.deps.config.strictPaths,
+      });
 
     let hardBlocked = analysis.hardBlocked;
     let denyTier = analysis.denyTier;

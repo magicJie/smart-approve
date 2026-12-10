@@ -164,7 +164,7 @@ function compileArgGlob(arg: string): RegExp | null {
 }
 
 /** Quote- and escape-aware segment split for negation scoping. */
-function splitCommandSegments(value: string): string[] {
+export function splitCommandSegments(value: string): string[] {
   const result: string[] = [];
   let start = 0;
   let quote: string | undefined;

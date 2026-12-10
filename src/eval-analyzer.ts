@@ -1659,7 +1659,7 @@ export class EvalCodeBehaviorAnalyzer {
     let shellPivot = false;
     const mergeInner = (inner: DangerAnalysis): void => {
       for (const behavior of inner.behaviors) {
-        if (behavior === "sensitive-working-directory") continue;
+        if (behavior === "sensitive-working-directory" || behavior === "model-review") continue;
         found.add(behavior);
       }
       if (inner.hardBlocked) innerHardBlocked = true;
@@ -1765,7 +1765,7 @@ export class EvalCodeBehaviorAnalyzer {
 
     // Sensitive cwd transitions are reviewable (DESIGN §3.1), not hard stops;
     // inner spawn hard blocks still apply (B2).
-    const hardBlocked = dangerousPayload || riskyLaunch || riskyArguments || innerHardBlocked;
+    const hardBlocked = innerHardBlocked;
 
     const behaviors = [...found];
     const labels = behaviors.map((behavior) => BEHAVIORS[behavior] || labelForBehavior(behavior));

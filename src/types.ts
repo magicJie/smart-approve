@@ -234,6 +234,8 @@ export interface DangerAnalysis {
    *  unresolved working directory).  The flow then offers no memory choice
    *  and ignores existing entries for that operation. */
   memoryEligible?: boolean;
+  /** Non-authorizing hints handed to model review. */
+  evidence?: { strictPathHint?: boolean };
 }
 
 /** A persisted or in-memory allow-list decision. */

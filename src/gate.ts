@@ -165,6 +165,9 @@ export abstract class ToolGate {
 
     const memoryEligible = analysis.memoryEligible !== false;
     const behaviorLabels = analysis.labels.map((item) => item[lang] || item.en);
+    if (analysis.evidence?.strictPathHint) {
+      behaviorLabels.push(`strictPaths (untrusted review hint): ${this.deps.config.strictPaths.join(", ")}`);
+    }
     const outcome = await this.approval.decide(
       {
         toolName: this.toolName,
