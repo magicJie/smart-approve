@@ -174,7 +174,7 @@ test("strictPaths blocks only confirmed write targets", () => {
 
 test("L2 allows simple read-only pipelines and exact null/fd redirections", () => {
   for (const command of [
-    "git status", "systemctl status", "docker ps", "kubectl get pods", "git -C repo status", "git --git-dir repo grep foo", "rg foo src | head -n 5", "fd . src", "find src -type f",
+    "git status", "systemctl status", "systemctl --user status orca-serve.service", "docker ps", "kubectl get pods", "git -C repo status", "git --git-dir repo grep foo", "rg foo src | head -n 5", "fd . src", "find src -type f",
     "echo hello", "printf '%s' hello", "sort src/list", "uniq input.txt",
     "hostname", "hostname -s", "date", "xxd file", "tree src",
     "echo hello > /dev/null", "echo hello 2>&1", "echo hello >&-",
@@ -187,7 +187,7 @@ test("L2 rejects every named execution and output bypass", () => {
     "rg --pre cat foo", "rg --pre-glob=x foo", "fd -x rm", "fd -X rm", "fd --exec=rm", "fd --exec-batch rm",
     "git -c core.pager=sh status", "git diff --output=x", "git log --output=x", "git grep -Ovim foo", "git grep -nO foo", "git grep -iO foo", "git grep --open-files-in-pager=x foo",
     "git -C repo grep -O foo", "git -C repo grep -nO foo", "git --git-dir repo grep -nO foo", "git --work-tree=repo grep -iO foo", "git --namespace foo grep -O foo",
-    "tree -o out", "uniq input.txt output.txt", "xxd -r input", "hostname newname", "date -s now", "date --set=now",
+    "tree -o out", "uniq input.txt output.txt", "kubectl --context get delete pod x", "xxd -r input", "hostname newname", "date -s now", "date --set=now",
     "sort -o out input", "sort --output=out input", "find . -exec rm {} +", "find . -execdir rm {} +",
     "find . -ok rm {} ;", "find . -okdir rm {} ;", "find . -delete", "find . -fls out", "find . -fprint out",
     "journalctl --vacuum-size=1M", "journalctl --rotate", "journalctl --flush",

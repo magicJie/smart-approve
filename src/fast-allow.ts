@@ -185,7 +185,9 @@ function validInvocation(stage: string, depth: number): boolean {
   if (name === "sre") return ["check", "status", "ps", "logs", "health", "inspect", "list", "diff", "version", "-h", "--help"].includes(args[0]);
   const rule = TABLE[name];
   if (!rule || hasDeniedFlag(args, rule.deny ?? [])) return false;
-  const sub = name === "git" ? gitSubcommand(args) : args.find((arg) => !arg.startsWith("-"));
+  const sub = name === "git" ? gitSubcommand(args)
+    : name === "systemctl" && args[0] === "--user" ? args[1]
+    : args[0] && !args[0].startsWith("-") ? args[0] : undefined;
   if (name === "git" && sub === "grep" && hasDeniedFlag(args, ["-O"])) return false;
   if (rule.subs) {
     return sub !== undefined && rule.subs.includes(sub);
