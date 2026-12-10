@@ -162,6 +162,9 @@ export class ApprovalFlow {
       logger.log(`${request.toolName}: remembered decision allows review`);
       return true;
     };
+    if (!canAsk && (request.requiresConfirmation || !config.autoInHeadless)) {
+      return this.needsApproval(request, request.requiresConfirmation ? "protected_no_ui" : "no_ui");
+    }
     if (!promptOnBlock && rememberedDecision()) return { allowed: true, source: "allowlist" };
 
     const preModel = resolveGateAction({
@@ -263,6 +266,8 @@ export class ApprovalFlow {
       useSelect, request.rememberScope, cacheable, signal,
     );
     if (signal?.aborted) return this.aborted();
+    const tracker = this.deps.rewriteTracker ?? rewriteTracker;
+    if (outcome.ok) tracker.recordAllow(sessionKey(ctx), `${request.toolName}:${normalize(request.promptSubject)}`);
     if (!outcome.ok) {
       return {
         allowed: false,

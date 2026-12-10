@@ -178,7 +178,7 @@ export class EvalToolGate extends ToolGate {
       ) {
         behaviors.add("self-privilege-tamper");
         hardBlocked = true;
-      } else if (!dynamicWrite && this.deps.config.strictPaths.some((root) => {
+      } else if (this.deps.config.strictPaths.some((root) => {
         const roots = semanticPathCandidates(root, sessionCwd);
         return candidates.some((candidate) => roots.some((strictRoot) =>
           candidate === strictRoot || candidate.startsWith(`${strictRoot}/`)));

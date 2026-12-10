@@ -58,6 +58,23 @@ test("SMART_APPROVE_MODE overrides file mode without persisting it", () => {
   }
 });
 
+test("SMART_APPROVE_MODE and defaults apply when no config file exists", () => {
+  const dir = tempDir();
+  const previous = process.env.SMART_APPROVE_MODE;
+  try {
+    process.env.SMART_APPROVE_MODE = "auto";
+    const store = new ConfigStore(silentLogger, dir);
+    assert.equal(store.config.mode, "auto");
+    assert.equal(store.config.autoOnBlock, "block");
+    assert.equal(store.config.interactiveOnBlock, "prompt");
+    assert.equal(store.config.analysisTimeoutMs, 10_000);
+  } finally {
+    if (previous === undefined) delete process.env.SMART_APPROVE_MODE;
+    else process.env.SMART_APPROVE_MODE = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("explicit mode persistence remains available", () => {
   const dir = tempDir();
   try {

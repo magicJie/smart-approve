@@ -471,10 +471,16 @@ export class BashToolGate extends ToolGate {
     // feeding it the already-switched cwd would apply `cd` twice.
     const analysisCwd = resolveRequestedCwd(requestedCwd, sessionBase);
     const analysis = leadingUnresolved || isUnresolvedCwd(analysisCwd)
-      ? analyzeCommand(subject)
+      ? analyzeCommand(subject, {
+        cwd: sessionBase,
+        cwdKnown: false,
+        strictPaths: this.deps.config.strictPaths,
+        protectedPathMatcher: this.deps.protectedPathMatcher,
+      })
       : analyzeBashOperation(subject, analysisCwd, sessionCwd, {
         hasUI: canAskUser(ctx),
         strictPaths: this.deps.config.strictPaths,
+        protectedPathMatcher: this.deps.protectedPathMatcher,
       });
 
     let hardBlocked = analysis.hardBlocked;

@@ -1,11 +1,10 @@
 interface CommandChain { count: number }
 interface SessionRewrites {
-  windowStart: number;
-  windowCount: number;
+  rewrites: number[];
   commands: Map<string, CommandChain>;
 }
 
-/** Per-session bounded consecutive rewrite chains; no cross-session directory buckets. */
+/** Per-session bounded consecutive rewrite chains and a sliding ten-minute budget. */
 export class RewriteTracker {
   private readonly sessions = new Map<string, SessionRewrites>();
   constructor(private readonly now: () => number = Date.now) {}
@@ -13,14 +12,15 @@ export class RewriteTracker {
   recordRewrite(sessionId: string, fingerprint: string): { repeated: boolean } {
     const now = this.now();
     let session = this.sessions.get(sessionId);
-    if (!session || now - session.windowStart >= 600_000) {
-      session = { windowStart: now, windowCount: 0, commands: new Map() };
+    if (!session) {
+      session = { rewrites: [], commands: new Map() };
       this.sessions.set(sessionId, session);
     }
+    session.rewrites = session.rewrites.filter((timestamp) => now - timestamp < 600_000);
     const command = session.commands.get(fingerprint) ?? { count: 0 };
-    if (command.count >= 1 || session.windowCount >= 3) return { repeated: true };
+    if (command.count >= 1 || session.rewrites.length >= 3) return { repeated: true };
     command.count++;
-    session.windowCount++;
+    session.rewrites.push(now);
     session.commands.set(fingerprint, command);
     return { repeated: false };
   }

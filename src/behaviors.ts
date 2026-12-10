@@ -14,6 +14,8 @@ import {
   type CommandInvocation,
 } from "./paths";
 import { isFastAllow } from "./fast-allow";
+import { quoteShellArgument } from "./file-targets";
+export { extractSimpleFileTargets, quoteShellArgument, isSensitiveWorkingDirectory } from "./file-targets";
 
 const LABELS: Record<string, { en: string; zh: string }> = {
   "delete-root-or-home": makeLabel("Delete root or home", "删除根目录或家目录"),
@@ -27,9 +29,10 @@ const LABELS: Record<string, { en: string; zh: string }> = {
   "self-privilege-tamper": makeLabel("Modify approval control plane", "篡改审批控制面"),
   "shutdown-reboot": makeLabel("Shutdown or reboot", "关机或重启"),
   "strict-path-write": makeLabel("Write to a strict path", "写入严格隔离路径"),
+  "protected-file-write": makeLabel("Write to a protected file", "写入受保护文件"),
   "model-review": makeLabel("Model review required", "需要模型审查"),
 };
-const HARD_IDS = new Set(Object.keys(LABELS).filter((id) => id !== "model-review"));
+const HARD_IDS = new Set(Object.keys(LABELS).filter((id) => !["model-review", "protected-file-write"].includes(id)));
 const SYSTEM_ROOTS = ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/sys", "/proc", "/dev", "/var", "/root", "/System", "/Library"];
 const INTERPRETERS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "node", "nodejs", "bun", "deno", "python", "python3", "perl", "ruby", "php"]);
 const READERS = new Set(["cat", "head", "tail", "wc", "ls", "stat", "file", "readlink", "realpath", "rg", "grep", "egrep", "fgrep", "fd", "find", "sort", "uniq", "xxd", "tree"]);
@@ -42,6 +45,8 @@ interface AnalyzeOptions {
   sessionCwd?: string;
   strictPaths?: string[];
   home?: string;
+  cwdKnown?: boolean;
+  protectedPathMatcher?: { isProtected(filePath: string, cwd?: string): boolean };
   isBlockDevice?: (target: string) => boolean;
 }
 interface Target { value: string; cwd: string }
@@ -89,10 +94,26 @@ function rawOperands(invocation: CommandInvocation): string[] {
   }
   return result;
 }
-function targetResult(invocation: CommandInvocation, cwd: string, home: string, writeOnly: boolean): TargetResult {
+function targetResult(invocation: CommandInvocation, cwd: string, home: string, writeOnly: boolean, cwdKnown = true): TargetResult {
   const { name, args } = invocation;
   let raws = NO_PATH_COMMANDS.has(name) ? [] : rawOperands(invocation);
-  if (!writeOnly && ["sort", "tree"].includes(name)) {
+  if (writeOnly && ["sort", "tree"].includes(name)) {
+    raws = [];
+    for (let i = 0; i < invocation.rawArgs.length; i++) {
+      const raw = invocation.rawArgs[i];
+      if (["-o", "--output"].includes(args[i])) raws.push(invocation.rawArgs[++i] ?? "");
+      else if (/^-o.+/.test(raw)) raws.push(raw.slice(2));
+      else if (raw.startsWith("--output=")) raws.push(raw.slice("--output=".length));
+    }
+  } else if (writeOnly && ["uniq", "xxd"].includes(name)) {
+    raws = raws.length >= 2 ? [raws[raws.length - 1]] : [];
+  } else if (writeOnly && name === "git") {
+    raws = [];
+    for (let i = 0; i < invocation.rawArgs.length; i++) {
+      if (invocation.args[i] === "--output") raws.push(invocation.rawArgs[++i] ?? "");
+      else if (invocation.args[i].startsWith("--output=")) raws.push(invocation.rawArgs[i].slice(invocation.rawArgs[i].indexOf("=") + 1));
+    }
+  } else if (!writeOnly && ["sort", "tree"].includes(name)) {
     for (const raw of invocation.rawArgs) {
       if (/^-o.+/.test(raw)) raws.push(raw.slice(2));
       else if (raw.startsWith("--output=")) raws.push(raw.slice("--output=".length));
@@ -137,25 +158,25 @@ function targetResult(invocation: CommandInvocation, cwd: string, home: string, 
   } else if (["sed", "perl", "awk", "yq"].includes(name)) {
     if (!writeOnly) raws = [];
     else if (!args.some((arg) => /^-[^-]*i/.test(arg) || arg.startsWith("--in-place"))) raws = [];
-  } else if (writeOnly && !WRITE_ALL.has(name)) {
+  } else if (writeOnly && !WRITE_ALL.has(name) && !["sort", "tree", "uniq", "xxd", "git"].includes(name)) {
     raws = [];
   }
   const targets: Target[] = [];
   let undeterminable = false;
   for (const raw of raws) {
     const value = expandedRaw(raw, home);
-    if (value === undefined) { undeterminable = true; continue; }
+    if (value === undefined || !cwdKnown && !path.isAbsolute(value)) { undeterminable = true; continue; }
     targets.push({ value, cwd });
   }
   for (const item of directoryWrites) {
     const source = expandedRaw(item.source, home);
     const directory = expandedRaw(item.directory, home);
-    if (source === undefined || directory === undefined) { undeterminable = true; continue; }
+    if (source === undefined || directory === undefined || !cwdKnown && !path.isAbsolute(directory)) { undeterminable = true; continue; }
     targets.push({ value: path.join(directory, path.basename(source)), cwd });
   }
   return { targets, undeterminable };
 }
-function redirectionTargets(stage: string, cwd: string, home: string, includeInput = false): TargetResult {
+function redirectionTargets(stage: string, cwd: string, home: string, includeInput = false, cwdKnown = true): TargetResult {
   const targets: Target[] = [];
   let undeterminable = false;
   let quote = "";
@@ -187,7 +208,7 @@ function redirectionTargets(stage: string, cwd: string, home: string, includeInp
     const match = rest.match(/^(?:'[^']*'|"(?:\\.|[^"])*"|\\.|[^\s;&|<>])+/);
     if (!match) { undeterminable = true; continue; }
     const value = expandedRaw(match[0], home);
-    if (value === undefined) undeterminable = true;
+    if (value === undefined || !cwdKnown && !path.isAbsolute(value)) undeterminable = true;
     else targets.push({ value, cwd });
     i = cursor + match[0].length - 1;
   }
@@ -235,8 +256,20 @@ function literalCd(invocation: CommandInvocation, cwd: string, home: string): st
 }
 function nestedCommands(invocation: CommandInvocation): string[] {
   const { name, args } = invocation;
+  if (["sudo", "doas"].includes(name)) {
+    const valueOptions = new Set(["-u", "--user", "-g", "--group", "-p", "--prompt", "-C", "--chdir", "-h", "--host"]);
+    const command: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      if (valueOptions.has(args[i])) { i++; continue; }
+      if (args[i].startsWith("-")) continue;
+      command.push(...args.slice(i).map(quoteShellArgument));
+      break;
+    }
+    return command.length > 0 ? [command.join(" ")] : [];
+  }
   if (INTERPRETERS.has(name)) {
-    const index = args.indexOf("-c");
+    const index = args.findIndex((arg) => arg === "-c" || arg === "--command" ||
+      ["sh", "bash", "zsh", "dash", "ksh"].includes(name) && /^-[^-]*c/.test(arg));
     return index >= 0 && args[index + 1] ? [args[index + 1]] : [];
   }
   if (name === "eval" || name === "source" || name === ".") return [args.join(" ")];
@@ -259,6 +292,7 @@ export function analyzeCommand(command: string, options: AnalyzeOptions = {}): D
   const home = options.home ?? process.env.HOME ?? os.homedir();
   const initialCwd = options.cwd ?? process.cwd();
   const strictRoots = options.strictPaths ?? [];
+  const cwdKnown = options.cwdKnown !== false;
   const found = new Set<string>();
   let strictPathHint = false;
   const scan = (text: string, cwd: string, depth: number): void => {
@@ -267,6 +301,11 @@ export function analyzeCommand(command: string, options: AnalyzeOptions = {}): D
     for (const item of heredocs.bodies) {
       const invocation = commandAndArgs(item.prefix);
       if (invocation && INTERPRETERS.has(invocation.name)) scan(item.body, cwd, depth + 1);
+      if (!item.quoted) {
+        for (const substitution of item.body.matchAll(/\$\(([\s\S]*?)\)|`([^`]+)`/g)) {
+          scan(substitution[1] ?? substitution[2] ?? "", cwd, depth + 1);
+        }
+      }
     }
     text = heredocs.text;
     if (/(?:^|[;&|])\s*:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/.test(text)) found.add("fork-bomb");
@@ -281,16 +320,17 @@ export function analyzeCommand(command: string, options: AnalyzeOptions = {}): D
       const invocation = invocations[i];
       if (!invocation) continue;
       const { name, args } = invocation;
-      const writes = targetResult(invocation, currentCwd, home, true);
-      const redirects = redirectionTargets(stages[i], currentCwd, home);
+      const writes = targetResult(invocation, currentCwd, home, true, cwdKnown);
+      const redirects = redirectionTargets(stages[i], currentCwd, home, false, cwdKnown);
       const writeTargets = [...writes.targets, ...redirects.targets];
-      const allTargets = targetResult(invocation, currentCwd, home, false).targets;
+      const allTargets = targetResult(invocation, currentCwd, home, false, cwdKnown).targets;
 
       if (["curl", "wget", "fetch"].includes(name) && invocations.slice(i + 1).some((next) => next && INTERPRETERS.has(next.name))) {
         found.add("remote-fetch-exec");
       }
+      const fdiskList = name === "fdisk" && args.some((arg) => ["-l", "--list"].includes(arg));
       if (name.startsWith("mkfs") || name === "wipefs" ||
-          name === "fdisk" && !args.every((arg) => ["-l", "--list"].includes(arg)) ||
+          name === "fdisk" && !fdiskList ||
           name === "parted" && !args.some((arg) => ["print", "--print"].includes(arg))) {
         found.add("block-device-write-or-format");
       }
@@ -298,7 +338,8 @@ export function analyzeCommand(command: string, options: AnalyzeOptions = {}): D
       if (writeTargets.some(credentialPath)) found.add("write-system-credential");
       if (writeTargets.some((target) => selfPrivilege(target, home))) found.add("self-privilege-tamper");
       if (writeTargets.some((target) => strictPath(target, strictRoots, home))) found.add("strict-path-write");
-      if (strictRoots.length > 0 && (strictPath({ value: currentCwd, cwd: currentCwd }, strictRoots, home) ||
+      if (writeTargets.some((target) => options.protectedPathMatcher?.isProtected(target.value, target.cwd))) found.add("protected-file-write");
+      if (strictRoots.length > 0 && (!cwdKnown || strictPath({ value: currentCwd, cwd: currentCwd }, strictRoots, home) ||
           strictRoots.some((root) => text.includes(root)))) strictPathHint = true;
 
       if (["rm", "rmdir", "mv"].includes(name)) {
@@ -310,7 +351,7 @@ export function analyzeCommand(command: string, options: AnalyzeOptions = {}): D
         if (allTargets.some(systemPath)) found.add("delete-sys-dir");
       }
       if (["chmod", "chown", "chgrp"].includes(name)) {
-        const permissionTargets = targetResult(invocation, currentCwd, home, true).targets;
+        const permissionTargets = targetResult(invocation, currentCwd, home, true, cwdKnown).targets;
         const owner = name === "chown" ? rawOperands(invocation).map(evaluateShellWord)[0]?.split(":")[0] : "";
         const currentUser = os.userInfo().username;
         if (permissionTargets.some((target) => systemPath(target) || candidates(target.value, currentCwd).some((candidate) => candidate === "/" || candidate === home)) ||
@@ -341,7 +382,7 @@ export function analyzeCommand(command: string, options: AnalyzeOptions = {}): D
     behaviors,
     labels: behaviors.map(labelForBehavior),
     hardBlocked,
-    requiresConfirmation: false,
+    requiresConfirmation: found.has("protected-file-write"),
     memoryEligible: true,
     ...(strictPathHint && !hardBlocked && !isFastAllow(source) ? { evidence: { strictPathHint: true } } : {}),
   };
@@ -359,76 +400,3 @@ export function normalize(cmd: string): string {
   return String(cmd ?? "").replace(/\\\n/g, "").replace(/[ \t\r]+/g, " ").replace(/\n{2,}/g, "\n").trim();
 }
 
-export function quoteShellArgument(value: string): string {
-  return `'${value.replaceAll("'", `'"'"'`)}'`;
-}
-
-export function extractSimpleFileTargets(command: string, cwd: string): TargetResult {
-  const home = process.env.HOME || os.homedir();
-  const result: TargetResult = { targets: [], undeterminable: false };
-  const heredocs = maskHeredocs(command);
-  result.undeterminable ||= heredocs.undeterminable ||
-    heredocs.bodies.some((item) => !item.quoted && /\$\(|`/.test(item.body));
-  let currentCwd = cwd;
-  let cwdKnown = true;
-  for (const stage of splitCommandSegments(heredocs.text)) {
-    const invocation = commandAndArgs(stage);
-    if (!invocation) { result.undeterminable = true; continue; }
-    if (invocation.name === "cd") {
-      const next = literalCd(invocation, currentCwd, home);
-      if (next === null) cwdKnown = false;
-      else {
-        currentCwd = next;
-        cwdKnown = true;
-      }
-      continue;
-    }
-    if (invocation.name === "git") {
-      const index = invocation.args.indexOf("-C");
-      if (index >= 0) {
-        const raw = invocation.rawArgs[index + 1];
-        const value = raw === undefined ? undefined : expandedRaw(raw, home);
-        if (value === undefined) result.undeterminable = true;
-        else result.targets.push({ value, cwd: currentCwd });
-      }
-    }
-    if (!READERS.has(invocation.name) && !WRITE_ALL.has(invocation.name) &&
-        !["cp", "mv", "install", "ln", "link", "dd", "sed", "perl", "awk", "yq"].includes(invocation.name) &&
-        !NO_PATH_COMMANDS.has(invocation.name)) result.undeterminable = true;
-    const targets = targetResult(invocation, currentCwd, home, false);
-    const redirects = redirectionTargets(stage, currentCwd, home, true);
-    result.undeterminable ||= targets.undeterminable || redirects.undeterminable;
-    const scopedTargets = [...targets.targets, ...redirects.targets.filter((target) => target.value !== "/dev/null")]
-      .filter((target) => {
-        if (cwdKnown || path.isAbsolute(target.value)) return true;
-        result.undeterminable = true;
-        return false;
-      });
-    result.targets.push(...scopedTargets);
-    for (const nested of nestedCommands(invocation)) {
-      const inner = extractSimpleFileTargets(nested, currentCwd);
-      result.undeterminable ||= inner.undeterminable;
-      result.targets.push(...inner.targets);
-    }
-  }
-  if (/\$\(|`/.test(heredocs.text)) result.undeterminable = true;
-  const seen = new Set<string>();
-  result.targets = result.targets.filter((target) => {
-    const key = `${target.cwd}\0${target.value}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-  return result;
-}
-
-export function isSensitiveWorkingDirectory(cwd: string, sessionCwd: string, baseCwd = sessionCwd): boolean {
-  const sessionRoots = candidates(sessionCwd, baseCwd);
-  const home = process.env.HOME || os.homedir();
-  const sensitiveHomeRoots = [".ssh", ".gnupg"].flatMap((entry) => candidates(path.join(home, entry), home));
-  return candidates(cwd, baseCwd).some((candidate) =>
-    !sessionRoots.some((root) => within(candidate, root)) &&
-    (SYSTEM_ROOTS.some((root) => within(candidate, root)) || within(candidate, "/private/etc") ||
-      sensitiveHomeRoots.some((root) => within(candidate, root)) ||
-      /\/\.(?:ssh|gnupg)(?:\/|$)/.test(candidate) || /\/\.(?:ssh|gnupg)(?:\/|$)/.test(path.resolve(baseCwd, cwd))));
-}

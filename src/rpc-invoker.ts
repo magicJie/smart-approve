@@ -43,6 +43,7 @@ interface RpcFrame {
 }
 
 interface PendingPrompt {
+  proc: child_process.ChildProcess;
   resolve: (text: string | null) => void;
   timer: ReturnType<typeof setTimeout> | undefined;
   graceTimer?: ReturnType<typeof setTimeout>;
@@ -176,6 +177,7 @@ export class RpcModelInvoker {
 
     const { promise, resolve } = Promise.withResolvers<string | null>();
     const pending: PendingPrompt = {
+      proc: this.proc!,
       resolve,
       timer: undefined,
       deltaBuffer: "",
@@ -300,17 +302,17 @@ export class RpcModelInvoker {
         // ignore pre-ready frames
         return;
       }
+      if (this.proc !== proc || this.pending?.proc !== proc) return;
       this.handleFrame(frame);
     };
     rl.on("line", onLine);
 
     proc.on("error", (err) => {
       this.logger.log(`rpc: spawn error: ${err.message}`);
-      if (shouldClearProcRef(this.proc, proc)) {
-        this.proc = null;
-        this.rl = null;
-        this.spawnPromise = null;
-      }
+      if (!shouldClearProcRef(this.proc, proc)) return;
+      this.proc = null;
+      this.rl = null;
+      this.spawnPromise = null;
       if (!ready) reject(err);
       else this.failPending(`process error: ${err.message}`);
     });
@@ -410,7 +412,11 @@ export class RpcModelInvoker {
     // If the process never settles (e.g. stuck), force-fail after a grace period.
     const p = this.pending;
     if (p && !p.graceTimer) {
-      p.graceTimer = setTimeout(() => this.settle(null), 1_500);
+      p.graceTimer = setTimeout(() => {
+        if (this.pending !== p) return;
+        this.logger.log("rpc: abort grace expired; killing stuck child");
+        this.kill();
+      }, 1_500);
     }
   }
 

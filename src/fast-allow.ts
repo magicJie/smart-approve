@@ -37,13 +37,15 @@ function hasDeniedFlag(args: string[], flags: string[]): boolean {
   return args.some((arg) => flags.some((flag) => {
     if (flag.endsWith("*")) return arg.startsWith(flag.slice(0, -1));
     if (arg === flag) return true;
+    if (/^-[A-Za-z]$/.test(flag) && /^-[^-][\s\S]*$/.test(arg) && arg.includes(flag[1])) return true;
     if (flag === "-o" && (arg === "-o" || /^-o.+/.test(arg))) return true;
     return flag.startsWith("--") && arg.startsWith(`${flag}=`);
   }));
 }
 
 function maskQuotedHeredocs(command: string): string | null {
-  const masked = command.replace(/<<-?[ \t]*(['"])([A-Za-z0-9_]+)\1[^\n]*\n[\s\S]*?^[ \t]*\2[ \t]*$/gm, "");
+  const masked = command.replace(/^(.*?)<<-?[ \t]*(['"])([A-Za-z0-9_]+)\2([^\n]*)\n[\s\S]*?^[ \t]*\3[ \t]*$/gm,
+    (_whole, prefix: string, _quote: string, _delimiter: string, tail: string) => `${prefix}${tail}\n`);
   return /<<(?!<)/.test(masked) ? null : masked;
 }
 
@@ -52,7 +54,7 @@ function splitStages(input: string): string[] | null {
   if (command === null) return null;
   const source = command
     .replace(/(?:\d*|&)?>>?\s*\/dev\/null(?=\s|$)/g, " ")
-    .replace(/\d?>&(?:\d+|-)/g, " ");
+    .replace(/\d?>&(?:\d+|-)(?=\s|$)/g, " ");
   const stages: string[] = [];
   let start = 0;
   let quote = "";
@@ -91,21 +93,21 @@ function splitStages(input: string): string[] | null {
   return stages;
 }
 
-function validSsh(args: string[], depth: number): boolean {
+function validSsh(rawArgs: string[], depth: number): boolean {
   if (depth > 0) return false;
   const positional: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = evaluateShellWord(rawArgs[i]);
     if (arg === "-o") {
-      if (++i >= args.length) return false;
-      if (!SSH_OPTIONS[args[i].split("=")[0].toLowerCase()]) return false;
+      if (++i >= rawArgs.length) return false;
+      if (!SSH_OPTIONS[evaluateShellWord(rawArgs[i]).split("=")[0].toLowerCase()]) return false;
     } else if (arg.startsWith("-o") && arg.length > 2) {
       if (!SSH_OPTIONS[arg.slice(2).split("=")[0].toLowerCase()]) return false;
     } else if (arg.startsWith("-")) return false;
-    else positional.push(arg);
+    else positional.push(rawArgs[i]);
   }
-  if (positional.length !== 2 || /[$`*?\[\]{}]/.test(positional[0])) return false;
-  return isFastAllow(positional[1], depth + 1);
+  if (positional.length !== 2 || /[$`*?\[\]{}]/.test(evaluateShellWord(positional[0]))) return false;
+  return isFastAllow(evaluateShellWord(positional[1]), depth + 1);
 }
 
 function validUniq(args: string[]): boolean {
@@ -118,20 +120,38 @@ function validUniq(args: string[]): boolean {
   return files <= 1;
 }
 
+function validXxd(args: string[]): boolean {
+  const valueOptions = new Set(["-g", "-c", "-l", "-s", "-o"]);
+  let files = 0;
+  for (let i = 0; i < args.length; i++) {
+    if (valueOptions.has(args[i])) i++;
+    else if (!args[i].startsWith("-") || args[i] === "-") files++;
+  }
+  return files <= 1;
+}
+
 function validInvocation(stage: string, depth: number): boolean {
   const tokens = roughTokenize(stage);
   let index = 0;
-  while (index < tokens.length && isAssignment(tokens[index])) index++;
+  while (index < tokens.length && isAssignment(tokens[index])) return false;
   if (index >= tokens.length) return false;
-  const name = path.basename(evaluateShellWord(tokens[index])).toLowerCase();
+  const program = evaluateShellWord(tokens[index]);
+  const normalizedProgram = path.posix.normalize(program);
+  if (program.includes("/")) {
+    const trustedDirectories = new Set(["/bin", "/usr/bin", "/usr/local/bin", "/sbin", "/usr/sbin"]);
+    if (!trustedDirectories.has(path.posix.dirname(normalizedProgram))) return false;
+  }
+  const name = path.posix.basename(normalizedProgram).toLowerCase();
   const rawArgs = tokens.slice(index + 1);
   const args = rawArgs.map(evaluateShellWord);
   if (WRAPPERS[name]) return false;
   if (RUNNERS[name]) return args.length === 1 && ["--version", "--help", "-h"].includes(args[0]);
-  if (name === "ssh") return validSsh(args, depth);
+  if (name === "ssh") return validSsh(rawArgs, depth);
+  if (name === "xxd") return validXxd(args) && !hasDeniedFlag(args, TABLE.xxd.deny ?? []);
   if (name === "hostname") return args.every((arg) => ["-s", "-f", "-i", "-I"].includes(arg));
   if (name === "uniq") return validUniq(args);
-  if (name === "fdisk") return args.length > 0 && args.every((arg) => ["-l", "--list"].includes(arg));
+  if (name === "fdisk") return args.some((arg) => ["-l", "--list"].includes(arg)) &&
+    args.every((arg) => ["-l", "--list"].includes(arg) || !arg.startsWith("-"));
   if (name === "cd") return args.length <= 1 && !/[$`*?\[\]{}]/.test(args[0] ?? "") && args[0] !== "-";
   if (name === "orca") {
     if (args[0] === "status") return true;

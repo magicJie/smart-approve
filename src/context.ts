@@ -33,16 +33,14 @@ export class SessionContextGatherer {
       const branch = manager.getBranch?.() ?? manager.getEntries?.();
       if (!Array.isArray(branch)) return null;
       const users: string[] = [];
-      const assistants: string[] = [];
       for (const entry of branch) {
         if (!entry || typeof entry !== "object") continue;
         const message = "message" in entry ? entry.message : entry;
         if (!message || typeof message !== "object" || !("role" in message)) continue;
-        if (message.role !== "user" && message.role !== "assistant") continue;
+        if (message.role !== "user") continue;
         const text = extractMessageText(message);
         if (!text?.trim()) continue;
-        const clean = stripAnsi(text).replace(/</g, "&lt;").replace(/>/g, "&gt;");
-        (message.role === "user" ? users : assistants).push(clean);
+        users.push(stripAnsi(text).replace(/</g, "&lt;").replace(/>/g, "&gt;"));
       }
 
       let remaining = Math.max(0, maxChars);
@@ -51,13 +49,11 @@ export class SessionContextGatherer {
         remaining -= result.length;
         return result;
       };
-      // Allocate newest-first so a small budget cannot hide the latest authorization.
+      const firstUser = users.length > 0 ? take(users[0], 1_000) || null : null;
       const recentUser = users.slice(1).slice(-3).reverse()
         .map((text) => take(text, 1_000)).filter(Boolean).reverse();
-      const firstUser = users.length > 0 ? take(users[0], 1_000) || null : null;
-      const latestAssistant = assistants.at(-1)?.replace(/```[\s\S]*?```/g, "\n[code omitted]\n") ?? "";
-      const recentAssistant = latestAssistant ? [take(latestAssistant, 400)].filter(Boolean) : [];
-      if (!firstUser && recentUser.length === 0 && recentAssistant.length === 0) return null;
+      const recentAssistant: string[] = [];
+      if (!firstUser && recentUser.length === 0) return null;
       return { firstUser, recentUser, recentAssistant };
     } catch (error) {
       this.logger?.log(`gatherSessionContext failed: ${error instanceof Error ? error.message : String(error)}`);

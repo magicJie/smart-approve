@@ -206,7 +206,7 @@ export class ConfigStore {
     } catch (e) {
       this.logger?.log(`config load failed, using defaults: ${e instanceof Error ? e.message : String(e)}`);
     }
-    return { ...DEFAULT_CONFIG };
+    return mergeConfig({});
   }
 
   /** Apply a partial change to the in-memory config (immediate effect).

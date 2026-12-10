@@ -12,7 +12,7 @@ function contextWith(messages: unknown[]): ExtensionCtx {
   };
 }
 
-test("context keeps only user text plus one bounded non-authoritative assistant excerpt", () => {
+test("context keeps only user text and filters tool and toolResult messages", () => {
   const messages = [
     { message: { role: "user", content: [{ type: "text", text: "Original task" }] } },
     { message: { role: "user", content: [{ type: "text", text: "Second" }, { type: "toolResult", text: "secret tool output" }] } },
@@ -26,26 +26,35 @@ test("context keeps only user text plus one bounded non-authoritative assistant 
   const gathered = new SessionContextGatherer().gather(contextWith(messages), 3_000);
   assert.equal(gathered?.firstUser, "Original task");
   assert.deepEqual(gathered?.recentUser, ["Second", "Third", "Latest authorization"]);
-  assert.deepEqual(gathered?.recentAssistant, ["Newest assistant plan"]);
+  assert.deepEqual(gathered?.recentAssistant, []);
   const formatted = new SessionContextGatherer().format(gathered, getI18n("en"));
-  assert.match(formatted, /non-authoritative/i);
-  assert.doesNotMatch(formatted, /tool must not appear|tool result must not appear|secret tool output/);
+  assert.doesNotMatch(formatted, /Newest assistant plan|tool must not appear|tool result must not appear|secret tool output/);
 });
 
-test("latest user instruction survives a small context budget", () => {
+test("latest user instruction survives after the first-user allocation", () => {
   const gathered = new SessionContextGatherer().gather(contextWith([
     { role: "user", content: "x".repeat(1_000) },
     { role: "user", content: "latest-explicit-authorization" },
-  ]), 40);
+  ]), 1_100);
+  assert.equal(gathered?.firstUser?.length, 1_000);
   assert.equal(gathered?.recentUser.at(-1), "latest-explicit-authorization");
 });
 
-test("assistant excerpts remove code blocks and cap at 400 characters", () => {
+test("firstUser receives budget before newest recent user messages and assistant text is excluded", () => {
   const gathered = new SessionContextGatherer().gather(contextWith([
-    { role: "user", content: "task" },
-    { role: "assistant", content: `before\`\`\`js\nprivate code\n\`\`\`after${"z".repeat(500)}` },
-  ]), 2_000);
-  assert.equal(gathered?.recentAssistant.length, 1);
-  assert.ok((gathered?.recentAssistant[0].length ?? 0) <= 400);
-  assert.doesNotMatch(gathered?.recentAssistant[0] ?? "", /private code/);
+    { role: "user", content: "A".repeat(700) },
+    { role: "user", content: "B".repeat(600) },
+    { role: "assistant", content: "assistant must not consume budget" },
+    { role: "user", content: "C".repeat(600) },
+  ]), 1_000);
+  assert.equal(gathered?.firstUser?.length, 700);
+  assert.deepEqual(gathered?.recentUser, ["C".repeat(300)]);
+  assert.deepEqual(gathered?.recentAssistant, []);
+
+  const tiny = new SessionContextGatherer().gather(contextWith([
+    { role: "user", content: "first".repeat(30) },
+    { role: "user", content: "latest" },
+  ]), 40);
+  assert.equal(tiny?.firstUser?.length, 40);
+  assert.deepEqual(tiny?.recentUser, []);
 });

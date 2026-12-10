@@ -62,7 +62,10 @@ function makeHarness(configOverrides: Partial<SmartApproveConfig> = {}, opts: Ha
     logger: { log: () => undefined },
     lang: "en" as Lang,
     t: getI18n("en"),
-    protectedPathMatcher: { isProtected: (filePath: string) => filePath === ".env" || filePath.endsWith("/.env") },
+    protectedPathMatcher: {
+      isProtected: (filePath: string) => filePath === ".env" || filePath.endsWith("/.env") ||
+        filePath === ".git/config" || filePath.endsWith("/.git/config") || filePath.includes(".git/hooks/"),
+    },
   };
   harness.ctx = {
     hasUI: opts.hasUI ?? true,
@@ -206,6 +209,7 @@ test("repeated rewrite prompts once in auto prompt mode", async () => {
   assert.equal((await run(BashToolGate, h, params)).content[0].text, "native-run");
   assert.equal(h.calls.dialogs, 1);
   assert.equal(h.calls.session + h.calls.permanent, 0);
+  assert.equal(code(await run(BashToolGate, h, params)), "REWRITE", "manual allow resets the command rewrite chain");
 });
 
 test("unattended autoInHeadless=false fails before model", async () => {
@@ -264,6 +268,57 @@ test("protected Eval writes are uncacheable and fail closed unattended", async (
   assert.equal(code(blocked), "NEEDS_APPROVAL");
   assert.equal(headless.calls.analyze, 0);
   assert.equal(headless.calls.dialogs, 0);
+});
+
+test("unattended gates run before remembered decisions", async () => {
+  const headless = makeHarness({ mode: "auto", autoInHeadless: false }, { hasUI: false, isAllowed: true });
+  const blocked = await run(BashToolGate, headless, { command: "echo $(touch /tmp/cache-gate)" });
+  assert.equal(code(blocked), "NEEDS_APPROVAL");
+  assert.equal(headless.calls.allowChecks, 0);
+  assert.equal(headless.calls.analyze, 0);
+
+  const protectedWrite = makeHarness({ mode: "auto", autoInHeadless: true }, { hasUI: false, isAllowed: true });
+  const protectedResult = await run(BashToolGate, protectedWrite, { command: "echo x > .env" });
+  assert.equal(code(protectedResult), "NEEDS_APPROVAL");
+  assert.equal(protectedWrite.calls.allowChecks, 0);
+  assert.equal(protectedWrite.calls.analyze, 0);
+
+  const remembered = makeHarness({ mode: "auto", autoInHeadless: true }, { hasUI: false, isAllowed: true });
+  const allowed = await run(BashToolGate, remembered, { command: "echo $(touch /tmp/cache-allowed)" });
+  assert.equal(allowed.content[0].text, "native-run");
+  assert.equal(remembered.calls.allowChecks, 1);
+});
+
+test("unknown cwd still checks absolute strict targets and only hints for relative writes", async () => {
+  const absolute = makeHarness({ mode: "auto", autoInHeadless: true, strictPaths: ["/data/sre-bsj"] }, { hasUI: false });
+  const blocked = await run(BashToolGate, absolute, { command: "cd \"$UNKNOWN\" && touch /data/sre-bsj/.smoke" });
+  assert.equal(code(blocked), "HARD_BLOCK");
+  assert.equal(absolute.calls.analyze, 0);
+
+  const relative = makeHarness({ mode: "auto", autoInHeadless: true, strictPaths: ["/data/sre-bsj"] }, { hasUI: false });
+  const reviewed = await run(BashToolGate, relative, { command: "cd \"$UNKNOWN\" && touch .smoke" });
+  assert.equal(reviewed.content[0].text, "native-run");
+  assert.equal(relative.calls.analyze, 1);
+});
+
+test("Eval checks confirmed writes even when the same cell has a dynamic write", async () => {
+  const h = makeHarness({ mode: "auto", strictPaths: ["/data/sre-bsj"] });
+  const result = await run(EvalToolGate, h, {
+    language: "js",
+    code: "await write(target, 'x'); await write('/data/sre-bsj/.smoke', 'x')",
+  });
+  assert.equal(code(result), "HARD_BLOCK");
+  assert.equal(h.calls.analyze, 0);
+});
+
+test("Bash explicit protected writes fail closed unattended including output options", async () => {
+  for (const command of ["echo x > .git/config", "sort -o .git/config input"]) {
+    const h = makeHarness({ mode: "auto", autoInHeadless: true }, { hasUI: false });
+    const result = await run(BashToolGate, h, { command });
+    assert.equal(code(result), "NEEDS_APPROVAL", command);
+    assert.equal(h.calls.analyze, 0, command);
+    assert.equal(h.calls.dialogs, 0, command);
+  }
 });
 
 test("self privilege Eval writes hard block without model", async () => {

@@ -61,6 +61,21 @@ test("protected operations fail closed unattended regardless of headless model s
   assert.equal(action.kind, "needs_approval");
 });
 
+test("rewrite budget slides over the last three rewrite timestamps", () => {
+  let now = 0;
+  const tracker = new RewriteTracker(() => now);
+  assert.equal(tracker.recordRewrite("s", "a").repeated, false);
+  now = 50_000;
+  assert.equal(tracker.recordRewrite("s", "b").repeated, false);
+  now = 100_000;
+  assert.equal(tracker.recordRewrite("s", "c").repeated, false);
+  assert.equal(tracker.recordRewrite("s", "d").repeated, true);
+  now = 600_000;
+  assert.equal(tracker.recordRewrite("s", "e").repeated, false, "oldest timestamp expired");
+  now = 600_001;
+  assert.equal(tracker.recordRewrite("s", "f").repeated, true, "the two newer timestamps still count");
+});
+
 test("rewrite tracker limits a command chain and the ten-minute session budget", () => {
   let now = 1_000;
   const tracker = new RewriteTracker(() => now);

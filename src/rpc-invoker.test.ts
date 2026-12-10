@@ -12,9 +12,19 @@ function fakeRpc(dir: string): string {
 const readline = require("node:readline");
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+let ignoreTerm = false;
+process.on("SIGTERM", () => { if (!ignoreTerm) process.exit(0); });
 rl.on("line", (line) => {
   const frame = JSON.parse(line);
   if (frame.type === "prompt") {
+    if (frame.message === "stuck") {
+      ignoreTerm = true;
+      setTimeout(() => {
+        send({ type: "agent_end", isTerminal: true, messages: [{ role: "assistant", content: "stale" }] });
+        process.exit(0);
+      }, 1600);
+      return;
+    }
     const delay = frame.message === "slow" ? 90 : 0;
     setTimeout(() => send({ type: "agent_end", isTerminal: true, messages: [{ role: "assistant", content: frame.message }] }), delay);
   }
@@ -23,6 +33,21 @@ send({ type: "ready", protocolVersion: 1 });
 `, { mode: 0o700 });
   return bin;
 }
+
+test("RPC timeout kills a stuck child and isolates late frames from the next request", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-rpc-stuck-"));
+  const invoker = new RpcModelInvoker(fakeRpc(dir), new Logger(dir), 0);
+  try {
+    const started = Date.now();
+    assert.equal(await invoker.prompt("@tiny", "stuck", { timeoutMs: 20 }), null);
+    assert.equal(await invoker.prompt("@tiny", "slow", { timeoutMs: 3_000 }), "slow");
+    assert.ok(Date.now() - started >= 1_500, "abort grace elapsed before forced cleanup");
+    assert.equal(invoker.isAlive, true, "replacement child is alive");
+  } finally {
+    invoker.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("RPC timeout starts at enqueue and a timed-out queued prompt never runs", async () => {
   // Integration boundary: a real child process and platform timers are the behavior under test.
