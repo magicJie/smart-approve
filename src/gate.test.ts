@@ -230,6 +230,41 @@ test("legacy native reason placeholders stay out of model notifications", async 
   assert.deepEqual(h.calls.notifications, ["[smart-approve] Auto-allowed by model"]);
 });
 
+test("user-denied copy omits fallback labels and retains concrete labels", () => {
+  for (const item of [
+    { lang: "zh" as const, fallback: "需要模型审查", denied: "[smart-approve] 用户拒绝", label: "写入受保护文件" },
+    { lang: "en" as const, fallback: "Model review required", denied: "[smart-approve] User denied", label: "Write to a protected file" },
+  ]) {
+    const t = getI18n(item.lang);
+    assert.equal(t.userDenied(""), item.denied);
+    assert.equal(t.userDenied(item.fallback), item.denied);
+    assert.equal(t.userDenied(item.label), `${item.denied}: ${item.label}`);
+  }
+});
+
+test("native prompt bodies show one localized verdict without raw identifiers", async () => {
+  const cases: Array<{ lang: Lang; analysis: ModelDecision; expected: string }> = [
+    { lang: "zh", analysis: { verdict: "deny_offtask", reason: "deny_offtask" }, expected: "决定来源: 模型分析（偏离任务）" },
+    { lang: "en", analysis: { verdict: "deny_offtask", reason: "deny_offtask" }, expected: "Decision source: model analysis (off-task)" },
+    {
+      lang: "en",
+      analysis: { verdict: "deny_severe", reason: "Native classifier selected deny_severe", protocol: "native" } as ModelDecision,
+      expected: "Decision source: model analysis (severe risk)",
+    },
+  ];
+  for (const item of cases) {
+    const h = makeHarness({ mode: "auto", autoOnBlock: "prompt" }, { lang: item.lang, analyzeResult: item.analysis });
+    const result = await run(BashToolGate, h, { command: "git push -f" });
+    const body = h.calls.bodies[0];
+    assert.equal(body.split(item.expected).length - 1, 1);
+    assert.ok(!body.includes("deny_offtask"));
+    assert.ok(!body.includes("Native classifier selected"));
+    assert.ok(!body.includes("Verdict:"));
+    assert.ok(!body.includes("Reason:"));
+    assert.equal(code(result), "DENY");
+  }
+});
+
 test("auto prompt uses one-time uncached prompts for deny and no verdict", async () => {
   for (const analysis of [null, { verdict: "deny_offtask", reason: "outside task" } as ModelDecision]) {
     const h = makeHarness({ mode: "auto", autoOnBlock: "prompt" }, { analyzeResult: analysis });

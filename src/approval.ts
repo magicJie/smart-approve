@@ -4,7 +4,7 @@ import type { SmartApproveConfig } from "./config";
 import type { AutoDecisionPolicy } from "./policy";
 import type { LoggerLike } from "./logger";
 import type { I18n, Lang, ModelBlockReason } from "./i18n";
-import { confirmWithRemember, formatAnalysis } from "./dialog";
+import { confirmWithRemember, formatAnalysis, isNativeAnalysis } from "./dialog";
 import { normalize } from "./behaviors";
 import { rewriteTracker, type RewriteTracker } from "./rewrite-tracker";
 
@@ -256,7 +256,7 @@ export class ApprovalFlow {
     const body = [
       action.severe ? "SEVERE MODEL VERDICT — one-time confirmation required" : "",
       analysisText ?? (config.llmAnalysis ? t.analysisUnavailable : t.analysisDisabled),
-      `Decision source: ${action.reason}`,
+      isNativeAnalysis(analysis) ? "" : `Decision source: ${action.reason}`,
       `${t.promptRule}: ${request.behaviorLabels.join("; ") || request.label}`,
       `${request.subjectLabel}: ${request.displaySubject}`,
       t.allowPrompt,
