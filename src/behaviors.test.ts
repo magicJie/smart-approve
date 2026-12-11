@@ -222,12 +222,20 @@ test("L2 admits only the new read-only diagnostics and safe shell options", () =
     "systemctl --user is-active orca-serve.service", "systemctl is-enabled orca-serve.service",
     "systemctl show orca-serve.service", "systemctl cat orca-serve.service",
     "systemctl list-units", "systemctl list-timers",
+    "systemctl --user show -p MainPID --value orca-serve.service",
+    "systemctl --user --no-pager status orca-serve.service", "systemctl --no-pager --plain --quiet status",
+    "systemctl -q status", "systemctl show --property MainPID", "systemctl show --property=MainPID",
+    "systemctl list-units --type service --state running", "systemctl list-units --type=service --state=running --all --no-legend",
+    "systemctl status -a -l --full", "systemctl status -n 5", "systemctl status --lines 5", "systemctl status --lines=5",
     "command -v orca", "set -e", "set -u", "set -eu", "set -euo pipefail", "set -o pipefail",
   ]) assert.equal(isFastAllow(command), true, command);
   for (const command of [
     "orca skills install x", "orca skills get", "command -v /tmp/x", "command -v '$COMMAND'",
     "set -- foo", "set -x", "set -e foo", "kubectl --context get delete x",
-    "systemctl --user --no-pager status orca-serve.service",
+    "systemctl status --when=cancel", "systemctl --host example status", "systemctl -H example status",
+    "systemctl --machine example status", "systemctl -M example status", "systemctl --root /tmp status",
+    "systemctl --image example status", "systemctl --unknown status", "systemctl status --user",
+    "systemctl show -p", "systemctl show -p --when=cancel",
   ]) assert.equal(isFastAllow(command), false, command);
 });
 

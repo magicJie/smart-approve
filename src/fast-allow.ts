@@ -148,6 +148,26 @@ function gitSubcommand(args: string[]): string | undefined {
   return args[index];
 }
 
+function systemctlSubcommand(args: string[]): string | undefined {
+  const valueOptions: Record<string, true> = { "-p": true, "--property": true, "--type": true, "--state": true, "-n": true, "--lines": true };
+  const flagOptions: Record<string, true> = { "--no-pager": true, "--plain": true, "--quiet": true, "-q": true, "--value": true, "--all": true, "-a": true, "-l": true, "--full": true, "--no-legend": true };
+  let sub: string | undefined;
+  for (let i = args[0] === "--user" ? 1 : 0; i < args.length; i++) {
+    const arg = args[i];
+    if (valueOptions[arg]) {
+      if (i + 1 >= args.length || args[i + 1].startsWith("-")) return undefined;
+      i++;
+    } else if (flagOptions[arg] || /^--(?:property|type|state|lines)=/.test(arg)) {
+      continue;
+    } else if (arg.startsWith("-")) {
+      return undefined;
+    } else {
+      sub ??= arg;
+    }
+  }
+  return sub;
+}
+
 function validSet(args: string[]): boolean {
   if (args.length === 0) return false;
   for (let i = 0; i < args.length; i++) {
@@ -204,7 +224,7 @@ function validInvocation(stage: string, depth: number): boolean {
   const rule = TABLE[name];
   if (!rule || hasDeniedFlag(args, rule.deny ?? [])) return false;
   const sub = name === "git" ? gitSubcommand(args)
-    : name === "systemctl" && args[0] === "--user" ? args[1]
+    : name === "systemctl" ? systemctlSubcommand(args)
     : args[0] && !args[0].startsWith("-") ? args[0] : undefined;
   if (name === "git" && sub === "grep" && hasDeniedFlag(args, ["-O"])) return false;
   if (rule.subs) {
