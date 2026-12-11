@@ -15,6 +15,7 @@ package-lock.json
 
 # Build output
 dist/
+dist-artifacts/
 build/
 *.js
 *.js.map
