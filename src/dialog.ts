@@ -8,9 +8,15 @@
 import type { DialogOptions, ExtensionCtx, RememberChoice, ModelDecision } from "./types";
 import type { I18n } from "./i18n";
 
+export function isNativeAnalysis(analysis: ModelDecision | null): boolean {
+  return analysis !== null && (analysis.reason === analysis.verdict ||
+    (analysis as ModelDecision & { protocol?: unknown }).protocol === "native");
+}
+
 /** Format model analysis into dialog body lines. */
-export function formatAnalysis(analysis: ModelDecision | null, _t: I18n): string | null {
+export function formatAnalysis(analysis: ModelDecision | null, t: I18n): string | null {
   if (!analysis) return null;
+  if (isNativeAnalysis(analysis)) return t.decisionSourceModel(t.modelVerdict(analysis.verdict));
   return [
     `Verdict: ${analysis.verdict}`,
     `Reason: ${analysis.reason}`,
