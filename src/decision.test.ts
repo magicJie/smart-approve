@@ -51,9 +51,12 @@ test("toast and log subjects truncate Chinese and emoji by code point", () => {
   const subject = `前缀   ${"中文😀".repeat(80)}`;
   const toast = formatDecisionToast("阻断", subject);
   const summary = toast.slice("[smart-approve] 阻断 · ".length);
-  assert.equal(Array.from(summary).length, 101);
+  assert.equal(Array.from(summary).length, 100);
+  assert.ok(Array.from(summary).length <= 100);
   assert.ok(summary.endsWith("…"));
-  assert.equal(summary, `${Array.from(subject.replace(/\s+/gu, " ").trim()).slice(0, 100).join("")}…`);
+  assert.equal(summary, `${Array.from(subject.replace(/\s+/gu, " ").trim()).slice(0, 99).join("")}…`);
+  assert.equal(compactSubject("😀😀", 1), "😀");
+  assert.equal(compactSubject("ab", 0), "");
 
   const entries: unknown[] = [];
   const logs: string[] = [];
@@ -66,9 +69,10 @@ test("toast and log subjects truncate Chinese and emoji by code point", () => {
   });
   const logged = loggedRecord(logs);
   assert.deepEqual(entries[0], logged);
-  assert.equal(Array.from(logged.subject).length, 201);
+  assert.equal(Array.from(logged.subject).length, 200);
+  assert.ok(Array.from(logged.subject).length <= 200);
   assert.ok(logged.subject.endsWith("…"));
-  assert.equal(logged.subject, `${Array.from(subject.replace(/\s+/gu, " ").trim()).slice(0, 200).join("")}…`);
+  assert.equal(logged.subject, `${Array.from(subject.replace(/\s+/gu, " ").trim()).slice(0, 199).join("")}…`);
   for (const value of [summary, logged.subject]) {
     assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value));
   }
@@ -103,4 +107,44 @@ test("logger failure does not lose the session entry or throw", () => {
     tool: "bash", decision: "user_denied", subject: "git push", cwd: "/work",
   }));
   assert.equal((entries[0] as DecisionRecord).decision, "user_denied");
+});
+
+test("session id failure omits only sessionId and preserves both audit sinks", () => {
+  const entries: DecisionRecord[] = [];
+  const logs: string[] = [];
+  const throwingCtx = ctx();
+  throwingCtx.sessionManager = { getSessionId: () => { throw new Error("session id unavailable"); } };
+  const recorder = new DecisionRecorder(
+    { appendEntry: (_type, data) => entries.push(data as DecisionRecord) },
+    { log: (line) => logs.push(line) },
+  );
+  assert.doesNotThrow(() => recorder.recordDecision(throwingCtx, {
+    tool: "bash", decision: "allow", subject: "git push", cwd: "/work",
+  }));
+  assert.equal(entries.length, 1);
+  assert.deepEqual(entries[0], loggedRecord(logs));
+  assert.ok(!("sessionId" in entries[0]));
+});
+
+test("reason and hint are single-line and capped at 200 code points", () => {
+  const reason = `  模型理由\n${"原因😀".repeat(80)}`;
+  const hint = `  重写建议\n${"建议😀".repeat(80)}`;
+  const entries: DecisionRecord[] = [];
+  const logs: string[] = [];
+  const recorder = new DecisionRecorder(
+    { appendEntry: (_type, data) => entries.push(data as DecisionRecord) },
+    { log: (line) => logs.push(line) },
+  );
+  recorder.recordDecision(ctx(), {
+    tool: "bash", decision: "rewrite", reason, hint, subject: "rm -rf dist", cwd: "/work",
+  });
+  const appended = entries[0];
+  assert.deepEqual(appended, loggedRecord(logs));
+  for (const [actual, input] of [[appended.reason, reason], [appended.hint, hint]] as const) {
+    assert.ok(actual);
+    assert.equal(Array.from(actual).length, 200);
+    assert.ok(Array.from(actual).length <= 200);
+    assert.ok(!actual.includes("\n"));
+    assert.equal(actual, `${Array.from(input.replace(/\s+/gu, " ").trim()).slice(0, 199).join("")}…`);
+  }
 });
