@@ -41,6 +41,8 @@ export interface ExtensionAPI {
   registerTool<TParams = unknown, TDetails = unknown>(tool: ToolDefinition<TParams, TDetails>): void;
   /** Return the current configured tool schemas and source metadata when supported. */
   getAllTools?: () => HostToolInfo[];
+  /** Append a custom session entry without adding it to the LLM context. */
+  appendEntry?: <T = unknown>(customType: string, data?: T) => void;
   /** Injected zod module for tool parameter schemas (runtime-injected by host). */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   zod: any;

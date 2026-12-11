@@ -62,6 +62,8 @@ A session tracks rewrite chains by normalized command. A command gets one rewrit
 
 Tool results distinguish `HARD_BLOCK`, `REWRITE`, `DENY`, and `NEEDS_APPROVAL` in `details.code`; `tool_call` reasons use the corresponding `[CODE]` prefix. `NEEDS_APPROVAL` includes orchestration-ask guidance rather than external-paste instructions.
 
+Allow-list, model, rewrite, and user decisions do not show success/denial toasts. Actual blocks show one compact localized warning with the reason and a code-point-safe subject summary. Every model/allow-list/rewrite/deny/hard-block/approval/user decision is written both as a `smart-approve` custom session entry and as one `decision {...}` JSON line in `smart-approve.log`; safe and empty-subject pass-throughs are not recorded. File-tool records contain target paths, never file bodies.
+
 ## Configuration
 
 ```json

@@ -1,5 +1,5 @@
 /** Orthogonal L3 gate, one-time prompting, and bounded rewrite handling. */
-import type { AgentToolResult, ExtensionCtx, ModelDecision, RememberChoice } from "./types";
+import type { AgentToolResult, ExtensionAPI, ExtensionCtx, ModelDecision, RememberChoice } from "./types";
 import type { SmartApproveConfig } from "./config";
 import type { AutoDecisionPolicy } from "./policy";
 import type { LoggerLike } from "./logger";
@@ -7,6 +7,12 @@ import type { I18n, Lang, ModelBlockReason } from "./i18n";
 import { confirmWithRemember, formatAnalysis, isNativeAnalysis } from "./dialog";
 import { normalize } from "./behaviors";
 import { rewriteTracker, type RewriteTracker } from "./rewrite-tracker";
+import {
+  DecisionRecorder,
+  formatDecisionToast,
+  type DecisionInput,
+  type DecisionKind,
+} from "./decision";
 
 export interface AllowListLike {
   isAllowed(tool: string, content: string, cwd: string, analysisCwd?: string): boolean;
@@ -38,6 +44,7 @@ export interface ApprovalDeps {
   logger: LoggerLike;
   lang: Lang;
   t: I18n;
+  pi?: Pick<ExtensionAPI, "appendEntry">;
   rewriteTracker?: RewriteTracker;
 }
 export interface ApprovalRequest {
@@ -148,8 +155,30 @@ function endAnalysisStatus(ctx: ExtensionCtx): void {
   }
 }
 
+type ApprovalDecision = Omit<DecisionInput, "tool" | "decision" | "subject" | "cwd" | "behaviors">;
+
 export class ApprovalFlow {
-  constructor(private readonly deps: ApprovalDeps) {}
+  private readonly decisions: DecisionRecorder;
+
+  constructor(private readonly deps: ApprovalDeps) {
+    this.decisions = new DecisionRecorder(deps.pi, deps.logger);
+  }
+
+  private record(
+    ctx: ExtensionCtx,
+    request: ApprovalRequest,
+    decision: DecisionKind,
+    detail: ApprovalDecision = {},
+  ): void {
+    this.decisions.recordDecision(ctx, {
+      ...detail,
+      tool: request.toolName,
+      decision,
+      behaviors: request.behaviorLabels,
+      subject: request.displaySubject,
+      cwd: request.cwd,
+    });
+  }
 
   async decide(request: ApprovalRequest, ctx: ExtensionCtx, signal?: AbortSignal): Promise<ApprovalOutcome> {
     const { config, allowList, logger, t } = this.deps;
@@ -165,15 +194,18 @@ export class ApprovalFlow {
       return true;
     };
     if (!canAsk && (request.requiresConfirmation || !config.autoInHeadless)) {
-      return this.needsApproval(request, request.requiresConfirmation ? "protected_no_ui" : "no_ui");
+      return this.needsApproval(request, request.requiresConfirmation ? "protected_no_ui" : "no_ui", ctx);
     }
-    if (!promptOnBlock && rememberedDecision()) return { allowed: true, source: "allowlist" };
+    if (!promptOnBlock && rememberedDecision()) {
+      this.record(ctx, request, "allowlist");
+      return { allowed: true, source: "allowlist" };
+    }
 
     const preModel = resolveGateAction({
       config, canAsk, modelRan: false, decision: null,
       requiresConfirmation: request.requiresConfirmation,
     });
-    if (preModel.kind === "needs_approval") return this.needsApproval(request, preModel.reason);
+    if (preModel.kind === "needs_approval") return this.needsApproval(request, preModel.reason, ctx);
     if (preModel.kind === "prompt") return this.askUser(request, null, preModel, ctx, signal);
 
     const analysis = await this.analyze(request, ctx, signal);
@@ -193,10 +225,13 @@ export class ApprovalFlow {
     logger.log(`${request.toolName}: gate action=${action.kind} verdict=${decision?.verdict ?? "none"}`);
 
     if (action.kind === "allow") {
-      ctx.ui.notify?.(t.autoAllowedByModel(request.label, modelDetail(analysis)), "info");
+      this.record(ctx, request, "allow", { reason: modelDetail(analysis), verdict: "allow" });
       return { allowed: true, source: "model" };
     }
     if (action.kind === "rewrite") {
+      this.record(ctx, request, "rewrite", {
+        reason: modelDetail(analysis), verdict: "rewrite", hint: action.hint,
+      });
       return {
         allowed: false,
         source: "rewrite",
@@ -207,20 +242,26 @@ export class ApprovalFlow {
       };
     }
     if (action.kind === "deny") {
-      const notification = t.autoBlockedByModel(request.label, action.reason, modelDetail(analysis));
+      const notification = formatDecisionToast(t.modelBlockReason(action.reason), request.displaySubject);
+      this.record(ctx, request, "deny", {
+        reason: action.reason,
+        verdict: decision?.verdict,
+        severe: action.severe ? true : undefined,
+      });
       ctx.ui.notify?.(notification, "warning");
+      const detail = modelDetail(analysis);
       return {
         allowed: false,
         source: "deny",
         result: this.error(
-          `${notification}\n${request.subjectLabel}: ${request.displaySubject}`,
+          `${notification}${detail ? `\n${t.decisionSourceModel(detail)}` : ""}\n${request.subjectLabel}: ${request.displaySubject}`,
           { blocked: true, code: "DENY", reason: action.reason, severe: action.severe },
         ),
       };
     }
-    if (action.kind === "needs_approval") return this.needsApproval(request, action.reason, analysis);
+    if (action.kind === "needs_approval") return this.needsApproval(request, action.reason, ctx, analysis);
     if (action.kind === "prompt") return this.askUser(request, analysis, action, ctx, signal);
-    return this.needsApproval(request, "no_verdict", analysis);
+    return this.needsApproval(request, "no_verdict", ctx, analysis);
   }
 
   private async analyze(request: ApprovalRequest, ctx: ExtensionCtx, signal?: AbortSignal): Promise<ModelDecision | null> {
@@ -272,10 +313,11 @@ export class ApprovalFlow {
     const tracker = this.deps.rewriteTracker ?? rewriteTracker;
     if (outcome.ok) tracker.recordAllow(sessionKey(ctx), `${request.toolName}:${normalize(request.promptSubject)}`);
     if (!outcome.ok) {
+      this.record(ctx, request, "user_denied");
       return {
         allowed: false,
         source: "user",
-        result: this.error(t.userDenied(request.label), {
+        result: this.error(`${t.userDenied(request.label)}\n${request.subjectLabel}: ${request.displaySubject}`, {
           blocked: true, code: "DENY", reason: "user_denied",
         }),
       };
@@ -288,11 +330,21 @@ export class ApprovalFlow {
       else if (request.memoryKey !== null) allowList.rememberPermanent(request.toolName, request.memoryKey, request.cwd);
     }
     logger.log(`${request.toolName}: user allowed (remember=${outcome.remember})`);
+    this.record(ctx, request, "user_allowed", { remember: outcome.remember });
     return { allowed: true, source: "user" };
   }
 
-  private needsApproval(request: ApprovalRequest, reason: string, analysis: ModelDecision | null = null): ApprovalOutcome {
+  private needsApproval(
+    request: ApprovalRequest,
+    reason: string,
+    ctx: ExtensionCtx,
+    analysis: ModelDecision | null = null,
+  ): ApprovalOutcome {
     const detail = analysis ? `\n${formatAnalysis(analysis, this.deps.t)}` : "";
+    this.record(ctx, request, "needs_approval", { reason, verdict: analysis?.verdict });
+    if (ctx.hasUI) {
+      ctx.ui.notify?.(formatDecisionToast(this.deps.t.needsApprovalReason(reason), request.displaySubject), "warning");
+    }
     return {
       allowed: false,
       source: reason === "no_verdict" ? "no-verdict" : "no-ui",
