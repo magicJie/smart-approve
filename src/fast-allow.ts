@@ -223,6 +223,7 @@ function validInvocation(stage: string, depth: number): boolean {
   if (name === "sre") return ["check", "status", "ps", "logs", "health", "inspect", "list", "diff", "version", "-h", "--help"].includes(args[0]);
   const rule = TABLE[name];
   if (!rule || hasDeniedFlag(args, rule.deny ?? [])) return false;
+  if (name === "systemctl" && rawArgs.some((arg) => !/^'[^']*'$/.test(arg) && arg.includes("$"))) return false;
   const sub = name === "git" ? gitSubcommand(args)
     : name === "systemctl" ? systemctlSubcommand(args)
     : args[0] && !args[0].startsWith("-") ? args[0] : undefined;

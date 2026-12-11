@@ -227,11 +227,13 @@ test("L2 admits only the new read-only diagnostics and safe shell options", () =
     "systemctl -q status", "systemctl show --property MainPID", "systemctl show --property=MainPID",
     "systemctl list-units --type service --state running", "systemctl list-units --type=service --state=running --all --no-legend",
     "systemctl status -a -l --full", "systemctl status -n 5", "systemctl status --lines 5", "systemctl status --lines=5",
+    "systemctl status '$FLAG'",
     "command -v orca", "set -e", "set -u", "set -eu", "set -euo pipefail", "set -o pipefail",
   ]) assert.equal(isFastAllow(command), true, command);
   for (const command of [
     "orca skills install x", "orca skills get", "command -v /tmp/x", "command -v '$COMMAND'",
     "set -- foo", "set -x", "set -e foo", "kubectl --context get delete x",
+    "systemctl status $FLAG", "systemctl status \"$FLAG\"",
     "systemctl status --when=cancel", "systemctl --host example status", "systemctl -H example status",
     "systemctl --machine example status", "systemctl -M example status", "systemctl --root /tmp status",
     "systemctl --image example status", "systemctl --unknown status", "systemctl status --user",
