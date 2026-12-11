@@ -21,8 +21,9 @@ const TABLE: Record<string, ReadonlyRule> = {
     subs: ["status", "diff", "log", "show", "grep", "rev-parse", "ls-files", "describe", "blame", "shortlog"],
     deny: ["-c", "--output", "--open-files-in-pager"],
   },
-  orca: {}, sre: {}, ssh: {}, cd: {},
-  systemctl: { subs: ["status"] }, docker: { subs: ["ps"] }, kubectl: { subs: ["get"] },
+  orca: {}, sre: {}, ssh: {}, cd: {}, set: {},
+  systemctl: { subs: ["status", "is-active", "is-enabled", "show", "cat", "list-units", "list-timers"] },
+  docker: { subs: ["ps"] }, kubectl: { subs: ["get"] },
 };
 
 const WRAPPERS: Record<string, true> = Object.fromEntries(
@@ -147,6 +148,39 @@ function gitSubcommand(args: string[]): string | undefined {
   return args[index];
 }
 
+function systemctlSubcommand(args: string[]): string | undefined {
+  const valueOptions: Record<string, true> = { "-p": true, "--property": true, "--type": true, "--state": true, "-n": true, "--lines": true };
+  const flagOptions: Record<string, true> = { "--no-pager": true, "--plain": true, "--quiet": true, "-q": true, "--value": true, "--all": true, "-a": true, "-l": true, "--full": true, "--no-legend": true };
+  let sub: string | undefined;
+  for (let i = args[0] === "--user" ? 1 : 0; i < args.length; i++) {
+    const arg = args[i];
+    if (valueOptions[arg]) {
+      if (i + 1 >= args.length || args[i + 1].startsWith("-")) return undefined;
+      i++;
+    } else if (flagOptions[arg] || /^--(?:property|type|state|lines)=/.test(arg)) {
+      continue;
+    } else if (arg.startsWith("-")) {
+      return undefined;
+    } else {
+      sub ??= arg;
+    }
+  }
+  return sub;
+}
+
+function validSet(args: string[]): boolean {
+  if (args.length === 0) return false;
+  for (let i = 0; i < args.length; i++) {
+    if (/^-[eu]+$/.test(args[i])) continue;
+    if ((args[i] === "-o" || /^-[eu]+o$/.test(args[i])) && args[i + 1] === "pipefail") {
+      i++;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 function validInvocation(stage: string, depth: number): boolean {
   const tokens = roughTokenize(stage);
   let index = 0;
@@ -169,6 +203,8 @@ function validInvocation(stage: string, depth: number): boolean {
   if (RUNNERS[name]) return args.length === 1 && ["--version", "--help", "-h"].includes(args[0]);
   if (name === "ssh") return validSsh(rawArgs, depth);
   if (name === "xxd") return validXxd(args) && !hasDeniedFlag(args, TABLE.xxd.deny ?? []);
+  if (name === "command") return args.length === 2 && args[0] === "-v" && /^[A-Za-z0-9._+-]+$/.test(args[1]);
+  if (name === "set") return validSet(args);
   if (name === "hostname") return args.every((arg) => ["-s", "-f", "-i", "-I"].includes(arg));
   if (name === "uniq") return validUniq(args);
   if (name === "fdisk") return args.some((arg) => ["-l", "--list"].includes(arg)) &&
@@ -177,6 +213,8 @@ function validInvocation(stage: string, depth: number): boolean {
   if (name === "orca") {
     if (args[0] === "status") return true;
     if (args[0] === "orchestration") return args.length === 3 && args[1] === "check" && args[2] === "--peek";
+    if (args[0] === "skills") return (args[1] === "get" && args.length === 3) ||
+      (args[1] === "list" && args.length === 2);
     const groups: Record<string, string[]> = {
       worktree: ["list", "show", "status"], terminal: ["list", "read", "status"], repo: ["list", "show"],
     };
@@ -185,8 +223,9 @@ function validInvocation(stage: string, depth: number): boolean {
   if (name === "sre") return ["check", "status", "ps", "logs", "health", "inspect", "list", "diff", "version", "-h", "--help"].includes(args[0]);
   const rule = TABLE[name];
   if (!rule || hasDeniedFlag(args, rule.deny ?? [])) return false;
+  if (name === "systemctl" && rawArgs.some((arg) => !/^'[^']*'$/.test(arg) && arg.includes("$"))) return false;
   const sub = name === "git" ? gitSubcommand(args)
-    : name === "systemctl" && args[0] === "--user" ? args[1]
+    : name === "systemctl" ? systemctlSubcommand(args)
     : args[0] && !args[0].startsWith("-") ? args[0] : undefined;
   if (name === "git" && sub === "grep" && hasDeniedFlag(args, ["-O"])) return false;
   if (rule.subs) {

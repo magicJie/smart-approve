@@ -49,7 +49,10 @@ export class SessionContextGatherer {
         remaining -= result.length;
         return result;
       };
-      const firstUser = users.length > 0 ? take(users[0], 1_000) || null : null;
+      const firstUserLimit = users.length === 1
+        ? remaining
+        : Math.min(2_500, Math.floor(remaining * 0.65));
+      const firstUser = users.length > 0 ? take(users[0], firstUserLimit) || null : null;
       const recentUser = users.slice(1).slice(-3).reverse()
         .map((text) => take(text, 1_000)).filter(Boolean).reverse();
       const recentAssistant: string[] = [];
