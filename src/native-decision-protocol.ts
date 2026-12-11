@@ -57,7 +57,7 @@ export class NativeDecisionProtocol {
     const verdict = answer.choice as DecisionVerdict;
     const decision = validateModelDecision({
       verdict,
-      reason: `Native classifier selected ${verdict}`,
+      reason: verdict,
       ...(verdict === "rewrite" ? { rewrite_hint: deterministicRewriteHint(subject) } : {}),
     }, "native");
     return decision;

@@ -50,7 +50,7 @@ test("native protocol strictly maps one choice and adds rewrite guidance", () =>
   const protocol = new NativeDecisionProtocol();
   const allow = protocol.parse({ answers: { verdict: { type: "choice", choice: "allow" } } }, "git status");
   assert.equal(allow?.verdict, "allow");
-  assert.ok(allow?.reason);
+  assert.equal(allow?.reason, "allow");
   const rewrite = protocol.parse({ answers: { verdict: { type: "choice", choice: "rewrite" } } }, "rm -rf ./dist");
   assert.equal(rewrite?.verdict, "rewrite");
   assert.ok(rewrite?.rewrite_hint);

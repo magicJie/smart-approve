@@ -3,7 +3,7 @@ import type { AgentToolResult, ExtensionCtx, ModelDecision, RememberChoice } fro
 import type { SmartApproveConfig } from "./config";
 import type { AutoDecisionPolicy } from "./policy";
 import type { LoggerLike } from "./logger";
-import type { I18n, Lang } from "./i18n";
+import type { I18n, Lang, ModelBlockReason } from "./i18n";
 import { confirmWithRemember, formatAnalysis } from "./dialog";
 import { normalize } from "./behaviors";
 import { rewriteTracker, type RewriteTracker } from "./rewrite-tracker";
@@ -66,7 +66,7 @@ export type GateAction =
   | { kind: "review" }
   | { kind: "allow" }
   | { kind: "rewrite"; hint: string }
-  | { kind: "deny"; reason: string; severe: boolean }
+  | { kind: "deny"; reason: ModelBlockReason; severe: boolean }
   | { kind: "needs_approval"; reason: string }
   | { kind: "prompt"; reason: string; severe: boolean; cacheable: boolean };
 
@@ -93,7 +93,9 @@ export function resolveGateAction(input: {
     return { kind: "rewrite", hint: decision.rewrite_hint ?? "Narrow the operation to the exact authorized target." };
   }
   if (decision?.verdict === "deny_offtask" || decision?.verdict === "deny_severe" || input.rewriteRepeated) {
-    const reason = input.rewriteRepeated ? "rewrite_limit" : decision!.verdict;
+    const reason: ModelBlockReason = input.rewriteRepeated
+      ? "rewrite_limit"
+      : decision?.verdict === "deny_severe" ? "deny_severe" : "deny_offtask";
     const severe = decision?.verdict === "deny_severe";
     return prompt
       ? { kind: "prompt", reason, severe, cacheable: false }
@@ -205,12 +207,13 @@ export class ApprovalFlow {
       };
     }
     if (action.kind === "deny") {
-      ctx.ui.notify?.(t.autoBlockedByModel(request.label, modelDetail(analysis)), "warning");
+      const notification = t.autoBlockedByModel(request.label, action.reason, modelDetail(analysis));
+      ctx.ui.notify?.(notification, "warning");
       return {
         allowed: false,
         source: "deny",
         result: this.error(
-          `${t.autoBlockedByModel(request.label, `${action.reason}: ${modelDetail(analysis)}`)}\n${request.subjectLabel}: ${request.displaySubject}`,
+          `${notification}\n${request.subjectLabel}: ${request.displaySubject}`,
           { blocked: true, code: "DENY", reason: action.reason, severe: action.severe },
         ),
       };
@@ -308,5 +311,9 @@ export class ApprovalFlow {
   }
 }
 export function modelDetail(analysis: ModelDecision | null): string {
-  return analysis ? `${analysis.verdict}: ${analysis.reason}` : "no verdict";
+  if (!analysis) return "";
+  const protocol = (analysis as ModelDecision & { protocol?: unknown }).protocol;
+  if (protocol === "native" || analysis.reason === analysis.verdict ||
+      /^Native classifier selected /.test(analysis.reason)) return "";
+  return analysis.reason.trim();
 }

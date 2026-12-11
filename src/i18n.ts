@@ -6,6 +6,8 @@
  * LC_ALL / LC_MESSAGES / LANG, and on macOS falls back to AppleLocale.
  */
 
+export type ModelBlockReason = "deny_offtask" | "deny_severe" | "rewrite_limit";
+
 export interface I18nLang {
   analyzing: string;
   confirmTitle: (label: string) => string;
@@ -25,7 +27,7 @@ export interface I18nLang {
   needsApprovalGuidance: string;
   userDenied: (label: string) => string;
   autoAllowedByModel: (label: string, detail: string) => string;
-  autoBlockedByModel: (label: string, detail: string) => string;
+  autoBlockedByModel: (label: string, reason: ModelBlockReason, detail: string) => string;
   autoBlockedDenyTier: (label: string) => string;
   decisionSourceModel: (detail: string) => string;
   decisionSourceNoVerdict: string;
@@ -63,6 +65,13 @@ export interface I18nLang {
 export type I18n = I18nLang;
 export type Lang = "zh" | "en";
 
+function modelLabelSuffix(label: string): string {
+  const concrete = label.trim();
+  return concrete && concrete !== "需要模型审查" && concrete !== "Model review required"
+    ? `: ${concrete}`
+    : "";
+}
+
 const I18N: Record<Lang, I18nLang> = {
   zh: {
     analyzing: "正在用模型分析风险…",
@@ -82,8 +91,11 @@ const I18N: Record<Lang, I18nLang> = {
     blockedNoVerdictNoUI: (label) => `[smart-approve] 拦截：模型没有给出有效判断，且当前没有可确认的界面: ${label}`,
     needsApprovalGuidance: "严禁要求用户复制到外部终端执行；优先改用安全等价方式。确需人工批准时，请通过编排 ask 提交五要素批准卡（任务、精确动作、目标、风险、回滚）。",
     userDenied: (label) => `[smart-approve] 用户拒绝: ${label}`,
-    autoAllowedByModel: (label, detail) => `[smart-approve] 模型自动放行（${detail}）: ${label}`,
-    autoBlockedByModel: (label, detail) => `[smart-approve] 模型自动拦截（${detail}）: ${label}`,
+    autoAllowedByModel: (label, detail) => `[smart-approve] 模型自动放行${detail ? `（${detail}）` : ""}${modelLabelSuffix(label)}`,
+    autoBlockedByModel: (label, reason, detail) => {
+      const category = { deny_offtask: "偏离任务", deny_severe: "高危越界", rewrite_limit: "重写次数超限" }[reason];
+      return `[smart-approve] 模型拦截（${category}${detail ? `：${detail}` : ""}）${modelLabelSuffix(label)}`;
+    },
     autoBlockedDenyTier: (label) => `[smart-approve] 已自动拦截（命中静态拒绝层级，且模型无有效判断）: ${label}`,
     decisionSourceModel: (detail) => `决定来源: 模型分析（${detail}）`,
     decisionSourceNoVerdict: "决定来源: 模型没有给出有效判断，需要人工确认",
@@ -135,8 +147,11 @@ const I18N: Record<Lang, I18nLang> = {
     blockedNoVerdictNoUI: (label) => `[smart-approve] Blocked: no usable model verdict and no UI is available to confirm: ${label}`,
     needsApprovalGuidance: "Do not ask the user to copy or paste this into an external terminal; prefer a safe equivalent. If human approval is essential, use orchestration ask to submit a five-part approval card (task, exact action, target, risk, rollback).",
     userDenied: (label) => `[smart-approve] User denied: ${label}`,
-    autoAllowedByModel: (label, detail) => `[smart-approve] Auto-allowed by model (${detail}): ${label}`,
-    autoBlockedByModel: (label, detail) => `[smart-approve] Auto-blocked by model (${detail}): ${label}`,
+    autoAllowedByModel: (label, detail) => `[smart-approve] Auto-allowed by model${detail ? ` (${detail})` : ""}${modelLabelSuffix(label)}`,
+    autoBlockedByModel: (label, reason, detail) => {
+      const category = { deny_offtask: "off-task", deny_severe: "severe risk", rewrite_limit: "rewrite limit reached" }[reason];
+      return `[smart-approve] Blocked by model (${category}${detail ? `: ${detail}` : ""})${modelLabelSuffix(label)}`;
+    },
     autoBlockedDenyTier: (label) => `[smart-approve] Auto-blocked (static deny tier, no usable model verdict): ${label}`,
     decisionSourceModel: (detail) => `Decision source: model analysis (${detail})`,
     decisionSourceNoVerdict: "Decision source: no usable model verdict; manual confirmation required",
