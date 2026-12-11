@@ -3,6 +3,7 @@ import { test } from "node:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as net from "node:net";
 import { analyzeCommand, extractSimpleFileTargets } from "./behaviors.ts";
 import { isFastAllow } from "./fast-allow.ts";
 
@@ -20,7 +21,8 @@ function review(command: string): void {
 test("L1 preserves mv sources and explicit output targets with semantic path resolution", () => {
   hard("mv /etc/example /tmp/example", "delete-sys-dir");
   const sorted = analyzeCommand("sort -o /data/sre-bsj/out /tmp/input", { strictPaths: ["/data/sre-bsj"] });
-  assert.equal(sorted.hardBlocked, true);
+  assert.equal(sorted.hardBlocked, false);
+  assert.equal(sorted.requiresConfirmation, true);
   assert.ok(sorted.behaviors.includes("strict-path-write"));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-strict-link-"));
   try {
@@ -29,7 +31,8 @@ test("L1 preserves mv sources and explicit output targets with semantic path res
     const alias = path.join(root, "alias");
     fs.symlinkSync(strict, alias, "dir");
     const linked = analyzeCommand(`touch ${path.join(alias, ".smoke")}`, { strictPaths: [strict] });
-    assert.equal(linked.hardBlocked, true);
+    assert.equal(linked.hardBlocked, false);
+    assert.equal(linked.requiresConfirmation, true);
     assert.ok(linked.behaviors.includes("strict-path-write"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -40,10 +43,12 @@ test("L1 preserves heredoc declaration tails and mv source writes", () => {
   hard("cat <<EOF > /etc/shadow\nbody\nEOF", "write-system-credential");
   hard("cat <<EOF | tee /etc/shadow\nbody\nEOF", "write-system-credential");
   const strictMove = analyzeCommand("mv /data/sre-bsj/source /tmp/destination", { strictPaths: ["/data/sre-bsj"] });
-  assert.equal(strictMove.hardBlocked, true);
+  assert.equal(strictMove.hardBlocked, false);
+  assert.equal(strictMove.requiresConfirmation, true);
   assert.ok(strictMove.behaviors.includes("strict-path-write"));
   const strictHeredoc = analyzeCommand("cat <<EOF > /data/sre-bsj/out\nbody\nEOF", { strictPaths: ["/data/sre-bsj"] });
-  assert.equal(strictHeredoc.hardBlocked, true);
+  assert.equal(strictHeredoc.hardBlocked, false);
+  assert.equal(strictHeredoc.requiresConfirmation, true);
   assert.ok(strictHeredoc.behaviors.includes("strict-path-write"));
   for (const command of [
     "mv -f /data/sre-bsj/a /tmp/b",
@@ -51,7 +56,8 @@ test("L1 preserves heredoc declaration tails and mv source writes", () => {
     "ln -f /tmp/a /data/sre-bsj/b",
   ]) {
     const analysis = analyzeCommand(command, { strictPaths: ["/data/sre-bsj"] });
-    assert.equal(analysis.hardBlocked, true, command);
+    assert.equal(analysis.hardBlocked, false, command);
+    assert.equal(analysis.requiresConfirmation, true, command);
     assert.ok(analysis.behaviors.includes("strict-path-write"), command);
   }
   hard("rm -f /", "delete-root-or-home");
@@ -109,8 +115,16 @@ test("L1 shell and remote execution disasters", () => {
 test("L1 block device rule blocks writes but not queries", () => {
   for (const command of [
     "mkfs.ext4 /dev/sda", "fdisk /dev/sda", "parted /dev/sda mklabel gpt",
-    "wipefs /dev/sda", "dd if=/dev/zero of=/dev/sda", "echo x > /dev/sda", "tee /dev/sda",
+    "wipefs /dev/sda", "dd if=/dev/zero of=/dev/sda", "echo x > /dev/sda", "echo x > /dev/st0", "tee /dev/sda",
   ]) hard(command, "block-device-write-or-format");
+  for (const command of ["echo x > /dev/stdout", "echo x > /dev/stderr", "echo x > /dev/starship"]) {
+    assert.equal(analyzeCommand(command).hardBlocked, false, command);
+  }
+  for (const target of ["/dev/loop0p1", "/dev/md127p1", "/dev/sdaa", "/dev/vdb", "/dev/xvdz"]) {
+    const analysis = analyzeCommand(`echo x > ${target}`, { strictPaths: ["/dev"] });
+    assert.equal(analysis.hardBlocked, true, target);
+    assert.ok(analysis.behaviors.includes("block-device-write-or-format"), target);
+  }
   for (const command of ["lsblk", "blkid", "fdisk -l", "fdisk -l /dev/sda", "parted /dev/sda print"]) {
     assert.equal(analyzeCommand(command).hardBlocked, false, command);
     assert.equal(isFastAllow(command), command !== "parted /dev/sda print");
@@ -156,11 +170,12 @@ test("L1 shutdown and reboot commands hard block", () => {
   }
 });
 
-test("strictPaths blocks only confirmed write targets", () => {
+test("strictPaths requires confirmation only for confirmed write targets", () => {
   const options = { cwd: "/workspace", strictPaths: ["/data/sre-bsj"] };
   for (const command of ["touch /data/sre-bsj/.smoke", "echo x > /data/sre-bsj/file", "cp x /data/sre-bsj/file"]) {
     const result = analyzeCommand(command, options);
-    assert.equal(result.hardBlocked, true, command);
+    assert.equal(result.hardBlocked, false, command);
+    assert.equal(result.requiresConfirmation, true, command);
     assert.ok(result.behaviors.includes("strict-path-write"));
   }
   const dynamic = analyzeCommand("touch \"$TARGET\"", options);
@@ -170,6 +185,80 @@ test("strictPaths blocks only confirmed write targets", () => {
   assert.equal(unknown.hardBlocked, false);
   assert.equal(unknown.evidence?.strictPathHint, true);
   assert.equal(analyzeCommand("cd /data/sre-bsj && ls", options).hardBlocked, false);
+});
+
+test("L2 allows only narrowly scoped private temporary ADB cleanup", async () => {
+  const privateDir = fs.mkdtempSync("/tmp/k70-item7.");
+  const sharedDir = fs.mkdtempSync("/var/tmp/smart-approve-adb-shared-");
+  const publicDir = fs.mkdtempSync("/tmp/smart-approve-adb-public-");
+  fs.chmodSync(publicDir, 0o755);
+  const servers: net.Server[] = [];
+  const listen = async (socket: string): Promise<void> => {
+    const server = net.createServer();
+    const listening = Promise.withResolvers<void>();
+    server.once("error", listening.reject);
+    server.listen(socket, listening.resolve);
+    await listening.promise;
+    servers.push(server);
+  };
+  try {
+    const socket = path.join(privateDir, "adb.sock");
+    const sharedSocket = path.join(sharedDir, "adb.sock");
+    const publicSocket = path.join(publicDir, "adb.sock");
+    await listen(socket);
+    await listen(sharedSocket);
+    await listen(publicSocket);
+    for (const command of [
+      `adb -L localfilesystem:${socket} kill-server`,
+      `adb -L=localfilesystem:${socket} kill-server`,
+      `/data/build/android-toolchain/android-sdk/platform-tools/adb -L localfilesystem:${socket} kill-server`,
+    ]) assert.equal(isFastAllow(command), true, command);
+
+    const linkedSocket = path.join(privateDir, "linked.sock");
+    fs.symlinkSync(sharedSocket, linkedSocket);
+    const regularFile = path.join(privateDir, "regular.sock");
+    fs.writeFileSync(regularFile, "");
+    const untrustedAdb = path.join(privateDir, "adb");
+    fs.writeFileSync(untrustedAdb, "", { mode: 0o700 });
+    const misleadingDir = path.join(privateDir, "misleading");
+    fs.mkdirSync(misleadingDir);
+    const misleadingAdb = path.join(misleadingDir, "adb");
+    fs.symlinkSync("/bin/cp", misleadingAdb);
+    for (const command of [
+      "adb kill-server",
+      "adb -L tcp:5037 kill-server",
+      "adb -L localfilesystem:/var/run/adb.sock kill-server",
+      "adb -L localfilesystem:/tmp/../etc/adb.sock kill-server",
+      `adb -L localfilesystem:${socket} shell echo x`,
+      `adb -H host -L localfilesystem:${socket} kill-server`,
+      `adb -P 5037 -L localfilesystem:${socket} kill-server`,
+      `adb -L localfilesystem:${socket} kill-server --extra`,
+      `adb -L localfilesystem:${socket} kill-server | cat`,
+      `adb -L localfilesystem:${socket} kill-server > /dev/null`,
+      `adb -L localfilesystem:${socket} kill-server; git status`,
+      `adb -L 'localfilesystem:${socket}' kill-server`,
+      "adb -L localfilesystem:/tmp/$USER/adb.sock kill-server",
+      `/data/build/../adb -L localfilesystem:${socket} kill-server`,
+      `/opt/sdk-*/adb -L localfilesystem:${socket} kill-server`,
+      `/opt/{sdk,other}/adb -L localfilesystem:${socket} kill-server`,
+      `./adb -L localfilesystem:${socket} kill-server`,
+      `${untrustedAdb} -L localfilesystem:${socket} kill-server`,
+      `${misleadingAdb} -L localfilesystem:${socket} kill-server`,
+      `adb -L localfilesystem:${linkedSocket} kill-server`,
+      `adb -L localfilesystem:${regularFile} kill-server`,
+      `adb -L localfilesystem:${publicSocket} kill-server`,
+      `adb -L localfilesystem:${path.join(privateDir, "missing.sock")} kill-server`,
+    ]) assert.equal(isFastAllow(command), false, command);
+  } finally {
+    for (const server of servers) {
+      const closed = Promise.withResolvers<void>();
+      server.close(() => closed.resolve());
+      await closed.promise;
+    }
+    fs.rmSync(privateDir, { recursive: true, force: true });
+    fs.rmSync(sharedDir, { recursive: true, force: true });
+    fs.rmSync(publicDir, { recursive: true, force: true });
+  }
 });
 
 test("L2 allows simple read-only pipelines and exact null/fd redirections", () => {

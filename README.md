@@ -26,13 +26,16 @@ Native background, PTY, service, kernel, cancellation, and result behavior remai
    - `reverse-shell-pivot`
    - `self-privilege-tamper`
    - `shutdown-reboot`
-   - `strict-path-write` for a statically confirmed target in `strictPaths`
 
-   Ordinary workspace deletion such as `rm -rf ./dist`, `nc -z`, `lsblk`, `blkid`, `fdisk -l`, and read-only credential-file references are not L1. Dynamic/undeterminable targets never become strict-path hard blocks; they reach L3 with a `strictPathHint` when relevant.
+   `strict-path-write` is not L1. A statically confirmed write to `strictPaths` requires a one-time human confirmation whenever the session is attended and has a UI, including `auto + autoOnBlock="block"`; model review and remembered approvals are bypassed. Unattended or no-UI sessions fail closed with `NEEDS_APPROVAL`. Any simultaneous true L1 match still returns `HARD_BLOCK` without a prompt.
+
+   Ordinary workspace deletion such as `rm -rf ./dist`, `nc -z`, `lsblk`, `blkid`, `fdisk -l`, and read-only credential-file references are not L1. Dynamic/undeterminable strict targets keep their existing L3 behavior with a `strictPathHint` when relevant.
 
 2. **L2 `ALLOW`**: a bounded command/subcommand/denied-flag table for statically read-only operations. Pipelines are allowed only when every stage passes. Write redirections other than exact `/dev/null` and pure fd duplication/closure, substitutions, background commands, unsafe wrappers, dynamic `cd`, expanding/unclosed heredocs, and unknown stages fall through to L3. `sed`, `awk`, and `yq` intentionally fall through.
 
    The table blocks execution/output escapes including `rg --pre`, `fd -x/-X`, `git -c`, Git output/pager options, `find -exec/-delete/-fprint*`, `sort -o`, `tree -o`, `xxd -r`, `date -s`, and `journalctl --vacuum-*/--rotate/--flush`.
+
+   One narrow side-effecting exception allows private ADB cleanup only as a single unquoted local command: `adb -L localfilesystem:/tmp/<safe-relative-path>.sock kill-server` or `adb -L=localfilesystem:/tmp/<safe-relative-path>.sock kill-server`. An absolute `.../adb` must name the explicitly trusted Android SDK or resolve under a trusted system executable directory. The endpoint must be a caller-owned Unix socket whose resolved path stays under `/tmp` in a caller-owned directory with no group/other permissions. Shared endpoints, regular files, missing or escaping socket paths, untrusted executables, traversal, other subcommands or options, shell composition, expansion, globbing, and redirection do not use L2.
 
    `ssh` is allowed only at depth one with literal host/command text, approved `-o` options, and a remote command that independently passes L2. `orca` exposes only read-only subcommands; message-consuming bare `orca orchestration check` is not L2 (`--peek` is required). `sre` exposes only its read-only inspection commands.
 
@@ -56,7 +59,7 @@ Native background, PTY, service, kernel, cancellation, and result behavior remai
 | `deny_offtask` / `deny_severe` | `DENY` | One-time uncached prompt; severe highlighted | — | — |
 | no valid verdict | `NEEDS_APPROVAL` | One-time uncached prompt | — | — |
 
-L1 always returns `HARD_BLOCK`; L2 always executes without interruption. `auto + block` and unattended paths never open a dialog. Unattended sessions with `autoInHeadless=false` fail closed before model review. Protected-path writes are always uncacheable and fail closed unattended.
+L1 always returns `HARD_BLOCK`; L2 always executes without interruption. Except for mandatory path confirmations, `auto + block` and unattended paths never open a dialog. Unattended sessions with `autoInHeadless=false` fail closed before model review. Protected-path and strict-path writes are always uncacheable, require an attended one-time human confirmation instead of model review, and fail closed unattended.
 
 A session tracks rewrite chains by normalized command. A command gets one rewrite before `rewrite_limit`; a ten-minute session window permits three rewrites total. Model `allow` resets that command's chain, and `session_shutdown` clears session state.
 
@@ -94,7 +97,7 @@ Runtime switching is session-local by default:
 
 ## Protected and approval-control paths
 
-Default protected globs include common credential files, `.git/config`, and `.git/hooks/**`. `protectedPaths` also covers direct file tools and Eval writes; these operations never use remembered approvals and block unattended.
+Default protected globs include common credential files, `.git/config`, and `.git/hooks/**`. `protectedPaths` and `strictPaths` cover direct file tools, Bash, Eval, and tracked `proc://` stdin; confirmed writes never use remembered approvals or model auto-allow and block unattended. Dynamic strict-path hints retain L3 review.
 
 Approval-control writes are always L1: `smart-approve*.json`, plugin directories under `~/.omp/plugins` and `~/.pi/plugins`, profile-level Smart Approve configs, `~/.orca/**`, `tg-approval-*.py`, and approval ledgers. Source trees such as `/data/repos/**` are not blocked by this rule.
 
@@ -119,4 +122,4 @@ Read-only sanitized replay (emits aggregate counts only, never source commands):
 bun run scripts/offline-replay.ts
 ```
 
-The replay scans complete, provably untruncated subjects in `~/.omp/logs/smart-approve.log` and `smart-approve.1.log`, checks all 11 L1 rules and strict-path self-lock elimination, and runs explicitly authorized L3 fixtures without network or model calls.
+The replay scans complete, provably untruncated subjects in `~/.omp/logs/smart-approve.log` and `smart-approve.1.log`, checks all 10 L1 rules and strict-path confirmation/self-lock elimination, and runs explicitly authorized L3 fixtures without network or model calls.

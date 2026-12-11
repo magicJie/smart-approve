@@ -44,7 +44,7 @@ interface CompiledPattern {
   negate: boolean;
 }
 
-function isWithinDirectory(candidate: string, directory: string): boolean {
+export function isWithinDirectory(candidate: string, directory: string): boolean {
   return candidate === directory ||
     candidate.startsWith(directory === path.sep ? path.sep : `${directory}${path.sep}`);
 }

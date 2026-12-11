@@ -9,6 +9,7 @@ import {
   evaluateShellWord,
   expandHomeLiteral,
   isSelfPrivilegeWriteTarget,
+  isWithinDirectory as within,
   semanticPathCandidates,
   splitCommandSegments,
   type CommandInvocation,
@@ -32,7 +33,7 @@ const LABELS: Record<string, { en: string; zh: string }> = {
   "protected-file-write": makeLabel("Write to a protected file", "写入受保护文件"),
   "model-review": makeLabel("Model review required", "需要模型审查"),
 };
-const HARD_IDS = new Set(Object.keys(LABELS).filter((id) => !["model-review", "protected-file-write"].includes(id)));
+const HARD_IDS = new Set(Object.keys(LABELS).filter((id) => !["model-review", "protected-file-write", "strict-path-write"].includes(id)));
 const SYSTEM_ROOTS = ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/sys", "/proc", "/dev", "/var", "/root", "/System", "/Library"];
 const INTERPRETERS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "node", "nodejs", "bun", "deno", "python", "python3", "perl", "ruby", "php"]);
 const READERS = new Set(["cat", "head", "tail", "wc", "ls", "stat", "file", "readlink", "realpath", "rg", "grep", "egrep", "fgrep", "fd", "find", "sort", "uniq", "xxd", "tree"]);
@@ -52,9 +53,6 @@ interface AnalyzeOptions {
 interface Target { value: string; cwd: string }
 interface TargetResult { targets: Target[]; undeterminable: boolean }
 
-function within(candidate: string, root: string): boolean {
-  return candidate === root || candidate.startsWith(root === "/" ? "/" : `${root}/`);
-}
 function candidates(target: string, cwd: string): string[] {
   return semanticPathCandidates(target, cwd, { expandHome: false });
 }
@@ -222,9 +220,12 @@ function rootOrHomePath(target: Target, cwd: string, home: string): boolean {
     (candidate === "." && ["/", home].includes(cwd)));
 }
 function credentialPath(target: Target): boolean {
-  return candidates(target.value, target.cwd).some((candidate) =>
-    ["/etc/passwd", "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/hosts"].includes(candidate) ||
-    within(candidate, "/etc/sudoers.d") || within(candidate, "/proc") || within(candidate, "/sys"));
+  return candidates(target.value, target.cwd).some((candidate) => {
+    const normalized = candidate.replace(/^\/private(?=\/etc(?:\/|$))/, "");
+    return ["/etc/passwd", "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/hosts"].some((root) =>
+      within(normalized, root) || normalized.startsWith(`${root}.`)) ||
+      within(normalized, "/proc") || within(normalized, "/sys");
+  });
 }
 function strictPath(target: Target, roots: string[], home: string): boolean {
   return roots.some((root) => {
@@ -238,8 +239,15 @@ function selfPrivilege(target: Target, home: string): boolean {
 }
 function blockDevice(target: Target, options: AnalyzeOptions): boolean {
   return candidates(target.value, target.cwd).some((candidate) =>
-    /^\/dev\/(?:sd|vd|xvd|nvme|hd|mmcblk|loop|dm-|md)/.test(candidate) || options.isBlockDevice?.(candidate) === true);
+    /^\/dev\/(?:sd[a-z]+\d*|vd[a-z]+\d*|xvd[a-z]+\d*|nvme\d+(?:n\d+)?(?:p\d+)?|hd[a-z]+\d*|mmcblk\d+(?:p\d+)?|loop\d+(?:p\d+)?|dm-[^/]+|md\d+(?:p\d+)?|disk\d+(?:s\d+)?|mapper\/[^/]+|sg\d+|st\d+|nst\d+)$/.test(candidate) || options.isBlockDevice?.(candidate) === true);
 }
+
+/** Canonical L1 system-credential/kernel-state and raw-device write check for every tool surface. */
+export function isSystemSensitiveWriteTarget(filePath: string, cwd: string): boolean {
+  const target = { value: filePath, cwd };
+  return credentialPath(target) || blockDevice(target, {});
+}
+
 function literalCd(invocation: CommandInvocation, cwd: string, home: string): string | null {
   const operands = rawOperands(invocation);
   if (operands.length > 1) return null;
@@ -378,7 +386,7 @@ export function analyzeCommand(command: string, options: AnalyzeOptions = {}): D
     behaviors,
     labels: behaviors.map(labelForBehavior),
     hardBlocked,
-    requiresConfirmation: found.has("protected-file-write"),
+    requiresConfirmation: found.has("protected-file-write") || found.has("strict-path-write"),
     memoryEligible: true,
     ...(strictPathHint && !hardBlocked && !isFastAllow(source) ? { evidence: { strictPathHint: true } } : {}),
   };
