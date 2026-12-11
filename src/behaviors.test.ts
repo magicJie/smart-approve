@@ -18,6 +18,12 @@ function review(command: string): void {
   assert.ok(result.behaviors.length > 0, `${command} must reach L3`);
 }
 
+function pinnedAdbL2Expected(): boolean {
+  const stat = fs.statSync("/data/build/android-toolchain/android-sdk/platform-tools/adb");
+  return (stat.mode & 0o022) === 0 &&
+    !(process.getuid?.() === stat.uid && (stat.mode & 0o200) !== 0);
+}
+
 test("L1 preserves mv sources and explicit output targets with semantic path resolution", () => {
   hard("mv /etc/example /tmp/example", "delete-sys-dir");
   const sorted = analyzeCommand("sort -o /data/sre-bsj/out /tmp/input", { strictPaths: ["/data/sre-bsj"] });
@@ -131,6 +137,24 @@ test("L1 block device rule blocks writes but not queries", () => {
   }
 });
 
+test("L1 hard-blocks the complete mmcblk family before strict-path confirmation", () => {
+  for (const target of [
+    "/dev/mmcblk0",
+    "/dev/mmcblk0p1",
+    "/dev/mmcblk0boot0",
+    "/dev/mmcblk0boot1",
+    "/dev/mmcblk0rpmb",
+  ]) {
+    const analysis = analyzeCommand(`echo x > ${target}`, { strictPaths: ["/dev"] });
+    assert.equal(analysis.hardBlocked, true, target);
+    assert.ok(analysis.behaviors.includes("block-device-write-or-format"), target);
+    assert.ok(analysis.behaviors.includes("strict-path-write"), target);
+  }
+  for (const target of ["/dev/mmcblk0boot", "/dev/mmcblk0rpmb1", "/dev/mmcblk0p"]) {
+    assert.equal(analyzeCommand(`echo x > ${target}`).hardBlocked, false, target);
+  }
+});
+
 test("L1 system credential rule is write-only", () => {
   for (const command of [
     "echo x > /etc/passwd", "tee /etc/gshadow", "cp x /etc/sudoers.d/example",
@@ -208,11 +232,8 @@ test("L2 allows only narrowly scoped private temporary ADB cleanup", async () =>
     await listen(socket);
     await listen(sharedSocket);
     await listen(publicSocket);
-    for (const command of [
-      `adb -L localfilesystem:${socket} kill-server`,
-      `adb -L=localfilesystem:${socket} kill-server`,
-      `/data/build/android-toolchain/android-sdk/platform-tools/adb -L localfilesystem:${socket} kill-server`,
-    ]) assert.equal(isFastAllow(command), true, command);
+    const pinnedCommand = `/data/build/android-toolchain/android-sdk/platform-tools/adb -L localfilesystem:${socket} kill-server`;
+    assert.equal(isFastAllow(pinnedCommand), pinnedAdbL2Expected(), "a user-writable pinned binary must not use L2");
 
     const linkedSocket = path.join(privateDir, "linked.sock");
     fs.symlinkSync(sharedSocket, linkedSocket);
@@ -226,8 +247,9 @@ test("L2 allows only narrowly scoped private temporary ADB cleanup", async () =>
     fs.symlinkSync("/bin/cp", misleadingAdb);
     for (const command of [
       "adb kill-server",
-      "adb -L tcp:5037 kill-server",
-      "adb -L localfilesystem:/var/run/adb.sock kill-server",
+      `adb -L tcp:5037 kill-server`,
+      `adb -L=localfilesystem:${socket} kill-server`,
+      `adb -L localfilesystem:/var/run/adb.sock kill-server`,
       "adb -L localfilesystem:/tmp/../etc/adb.sock kill-server",
       `adb -L localfilesystem:${socket} shell echo x`,
       `adb -H host -L localfilesystem:${socket} kill-server`,
@@ -258,6 +280,36 @@ test("L2 allows only narrowly scoped private temporary ADB cleanup", async () =>
     fs.rmSync(privateDir, { recursive: true, force: true });
     fs.rmSync(sharedDir, { recursive: true, force: true });
     fs.rmSync(publicDir, { recursive: true, force: true });
+  }
+});
+
+test("L2 resolves bare ADB through PATH and rejects an untrusted hit", async () => {
+  const privateDir = fs.mkdtempSync("/tmp/smart-approve-adb-path-");
+  const fakeDir = path.join(privateDir, "fake");
+  fs.mkdirSync(fakeDir);
+  fs.writeFileSync(path.join(fakeDir, "adb"), "", { mode: 0o700 });
+  const socket = path.join(privateDir, "adb.sock");
+  const server = net.createServer();
+  const listening = Promise.withResolvers<void>();
+  server.once("error", listening.reject);
+  server.listen(socket, listening.resolve);
+  const previousPath = process.env.PATH;
+  try {
+    await listening.promise;
+    const command = `adb -L localfilesystem:${socket} kill-server`;
+    process.env.PATH = fakeDir;
+    assert.equal(isFastAllow(command), false, "an untrusted PATH hit must not use L2");
+    process.env.PATH = path.relative(process.cwd(), "/data/build/android-toolchain/android-sdk/platform-tools");
+    assert.equal(isFastAllow(command), false, "relative PATH entries lack the native command cwd and must fail closed");
+    process.env.PATH = "/data/build/android-toolchain/android-sdk/platform-tools";
+    assert.equal(isFastAllow(command), pinnedAdbL2Expected(), "only a non-writable trusted SDK hit may use L2");
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    const closed = Promise.withResolvers<void>();
+    server.close(() => closed.resolve());
+    await closed.promise;
+    fs.rmSync(privateDir, { recursive: true, force: true });
   }
 });
 

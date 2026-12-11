@@ -35,7 +35,7 @@ Native background, PTY, service, kernel, cancellation, and result behavior remai
 
    The table blocks execution/output escapes including `rg --pre`, `fd -x/-X`, `git -c`, Git output/pager options, `find -exec/-delete/-fprint*`, `sort -o`, `tree -o`, `xxd -r`, `date -s`, and `journalctl --vacuum-*/--rotate/--flush`.
 
-   One narrow side-effecting exception allows private ADB cleanup only as a single unquoted local command: `adb -L localfilesystem:/tmp/<safe-relative-path>.sock kill-server` or `adb -L=localfilesystem:/tmp/<safe-relative-path>.sock kill-server`. An absolute `.../adb` must name the explicitly trusted Android SDK or resolve under a trusted system executable directory. The endpoint must be a caller-owned Unix socket whose resolved path stays under `/tmp` in a caller-owned directory with no group/other permissions. Shared endpoints, regular files, missing or escaping socket paths, untrusted executables, traversal, other subcommands or options, shell composition, expansion, globbing, and redirection do not use L2.
+   One narrow side-effecting exception allows private ADB cleanup only as a single unquoted local command: `adb -L localfilesystem:/tmp/<safe-relative-path>.sock kill-server`. Bare `adb` is resolved through the effective `PATH`; every candidate must resolve to the explicitly trusted Android SDK or an `adb` under a trusted system executable directory, with no group/other-writable or invoking-user-writable target. The endpoint must be a caller-owned Unix socket whose resolved path stays under `/tmp` in a caller-owned directory with no group/other permissions. Shared endpoints, regular files, missing or escaping socket paths, untrusted executables, traversal, other subcommands or options, shell composition, expansion, globbing, and redirection do not use L2.
 
    `ssh` is allowed only at depth one with literal host/command text, approved `-o` options, and a remote command that independently passes L2. `orca` exposes only read-only subcommands; message-consuming bare `orca orchestration check` is not L2 (`--peek` is required). `sre` exposes only its read-only inspection commands.
 
@@ -83,6 +83,8 @@ Allow-list, model, rewrite, and user decisions do not show success/denial toasts
 ```
 
 Defaults: `mode="interactive"`, `autoOnBlock="block"`, `interactiveOnBlock="prompt"`, and `analysisTimeoutMs=10000`. Set `SMART_APPROVE_MODE=auto|interactive` to override the file mode for a process. A timeout of `0` disables the plugin deadline; provider limits still apply. RPC queue wait counts toward the same total timeout, with a 1.5-second abort grace.
+
+`strictPaths` entries that are relative resolve from the session cwd; `~`, `~/…`, `$HOME`, and `${HOME}` resolve from the session home. Bash, direct file tools, Eval, and tracked proc stdin all use this same lexical-plus-symlink resolution. A statically confirmed strict-path write requires one-time human confirmation rather than an L1 hard block; any independent true L1 rule still takes precedence.
 
 Legacy `autoBlockRisk`, `autoAllowBehaviors`, and `autoFallback` keys are parsed and preserved on write but ignored. Loading them logs one deprecation message at most.
 

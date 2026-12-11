@@ -10,6 +10,7 @@ import {
   expandHomeLiteral,
   isSelfPrivilegeWriteTarget,
   isWithinDirectory as within,
+  resolveStrictPathRoots,
   semanticPathCandidates,
   splitCommandSegments,
   type CommandInvocation,
@@ -227,19 +228,16 @@ function credentialPath(target: Target): boolean {
       within(normalized, "/proc") || within(normalized, "/sys");
   });
 }
-function strictPath(target: Target, roots: string[], home: string): boolean {
-  return roots.some((root) => {
-    const resolvedRoots = candidates(root, home);
-    return candidates(target.value, target.cwd).some((candidate) =>
-      resolvedRoots.some((resolved) => within(candidate, resolved)));
-  });
+function strictPath(target: Target, roots: readonly string[]): boolean {
+  return candidates(target.value, target.cwd).some((candidate) =>
+    roots.some((resolved) => within(candidate, resolved)));
 }
 function selfPrivilege(target: Target, home: string): boolean {
   return isSelfPrivilegeWriteTarget(target.value, target.cwd, home);
 }
 function blockDevice(target: Target, options: AnalyzeOptions): boolean {
   return candidates(target.value, target.cwd).some((candidate) =>
-    /^\/dev\/(?:sd[a-z]+\d*|vd[a-z]+\d*|xvd[a-z]+\d*|nvme\d+(?:n\d+)?(?:p\d+)?|hd[a-z]+\d*|mmcblk\d+(?:p\d+)?|loop\d+(?:p\d+)?|dm-[^/]+|md\d+(?:p\d+)?|disk\d+(?:s\d+)?|mapper\/[^/]+|sg\d+|st\d+|nst\d+)$/.test(candidate) || options.isBlockDevice?.(candidate) === true);
+    /^\/dev\/(?:sd[a-z]+\d*|vd[a-z]+\d*|xvd[a-z]+\d*|nvme\d+(?:n\d+)?(?:p\d+)?|hd[a-z]+\d*|mmcblk\d+(?:boot\d+|rpmb|p\d+)?|loop\d+(?:p\d+)?|dm-[^/]+|md\d+(?:p\d+)?|disk\d+(?:s\d+)?|mapper\/[^/]+|sg\d+|st\d+|nst\d+)$/.test(candidate) || options.isBlockDevice?.(candidate) === true);
 }
 
 /** Canonical L1 system-credential/kernel-state and raw-device write check for every tool surface. */
@@ -292,7 +290,8 @@ export function analyzeCommand(command: string, options: AnalyzeOptions = {}): D
   const source = String(command ?? "");
   const home = options.home ?? process.env.HOME ?? os.homedir();
   const initialCwd = options.cwd ?? process.cwd();
-  const strictRoots = options.strictPaths ?? [];
+  const strictPathConfig = options.strictPaths ?? [];
+  const strictRoots = resolveStrictPathRoots(strictPathConfig, options.sessionCwd ?? initialCwd, home);
   const cwdKnown = options.cwdKnown !== false;
   const found = new Set<string>();
   let strictPathHint = false;
@@ -341,10 +340,10 @@ export function analyzeCommand(command: string, options: AnalyzeOptions = {}): D
       if (writeTargets.some((target) => blockDevice(target, options))) found.add("block-device-write-or-format");
       if (writeTargets.some(credentialPath)) found.add("write-system-credential");
       if (writeTargets.some((target) => selfPrivilege(target, home))) found.add("self-privilege-tamper");
-      if (writeTargets.some((target) => strictPath(target, strictRoots, home))) found.add("strict-path-write");
+      if (writeTargets.some((target) => strictPath(target, strictRoots))) found.add("strict-path-write");
       if (writeTargets.some((target) => options.protectedPathMatcher?.isProtected(target.value, target.cwd))) found.add("protected-file-write");
-      if (strictRoots.length > 0 && (!cwdKnown || strictPath({ value: currentCwd, cwd: currentCwd }, strictRoots, home) ||
-          strictRoots.some((root) => text.includes(root)))) strictPathHint = true;
+      if (strictPathConfig.length > 0 && (!cwdKnown || strictPath({ value: currentCwd, cwd: currentCwd }, strictRoots) ||
+          strictPathConfig.some((root) => text.includes(root)))) strictPathHint = true;
 
       if (["rm", "rmdir", "mv"].includes(name)) {
         const lastOperand = evaluateShellWord(invocation.rawArgs[invocation.rawArgs.length - 1] ?? "");

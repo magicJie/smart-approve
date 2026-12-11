@@ -172,16 +172,26 @@ test("private temporary ADB cleanup bypasses L3 but shared cleanup does not", as
   server.listen(socket, listening.resolve);
   try {
     await listening.promise;
-    for (const command of [
-      `adb -L localfilesystem:${socket} kill-server`,
-      `/data/build/android-toolchain/android-sdk/platform-tools/adb -L localfilesystem:${socket} kill-server`,
-    ]) {
-      const h = makeHarness({ mode: "auto", autoOnBlock: "block" }, { analyzeResult: { verdict: "deny_offtask", reason: "off task" } });
-      const result = await run(BashToolGate, h, { command });
-      assert.equal(result.content[0].text, "native-run", command);
-      assert.equal(h.calls.analyze, 0, command);
-      assert.equal(h.calls.dialogs, 0, command);
-    }
+    const pinnedStat = fs.statSync("/data/build/android-toolchain/android-sdk/platform-tools/adb");
+    const expectedL2 = (pinnedStat.mode & 0o022) === 0 &&
+      !(process.getuid?.() === pinnedStat.uid && (pinnedStat.mode & 0o200) !== 0);
+    await withEnvironment({ PATH: "/data/build/android-toolchain/android-sdk/platform-tools" }, async () => {
+      for (const command of [
+        `adb -L localfilesystem:${socket} kill-server`,
+        `/data/build/android-toolchain/android-sdk/platform-tools/adb -L localfilesystem:${socket} kill-server`,
+      ]) {
+        const h = makeHarness({ mode: "auto", autoOnBlock: "block" }, { analyzeResult: { verdict: "deny_offtask", reason: "off task" } });
+        const result = await run(BashToolGate, h, { command });
+        if (expectedL2) {
+          assert.equal(result.content[0].text, "native-run", command);
+          assert.equal(h.calls.analyze, 0, command);
+        } else {
+          assert.equal(code(result), "DENY", command);
+          assert.equal(h.calls.analyze, 1, command);
+        }
+        assert.equal(h.calls.dialogs, 0, command);
+      }
+    });
   } finally {
     const closed = Promise.withResolvers<void>();
     server.close(() => closed.resolve());
@@ -425,6 +435,9 @@ const strictWriteCases = [
   { gate: BashToolGate, params: { command: "mv /data/sre-bsj/source /tmp/destination" } },
   { gate: BashToolGate, params: { command: "cat <<EOF > /data/sre-bsj/.smoke\nx\nEOF" } },
   { gate: EvalToolGate, params: { language: "js", code: "await write('/data/sre-bsj/.smoke', 'x')" } },
+  { gate: EvalToolGate, params: { language: "js", code: "Bun.spawn(['touch', '/data/sre-bsj/.smoke'])" } },
+  { gate: EvalToolGate, params: { language: "py", code: "!touch /data/sre-bsj/.smoke" } },
+  { gate: EvalToolGate, params: { language: "py", code: "!cd $D\n!touch /data/sre-bsj/.smoke" } },
 ] as const;
 
 test("strictPaths requires one-time attended confirmation in auto block mode", async () => {

@@ -190,27 +190,53 @@ function isAdbStage(stage: string): boolean {
   return path.posix.basename(evaluateShellWord(tokens[0])).toLowerCase() === "adb";
 }
 
-function validPrivateAdbCleanup(program: string, args: string[]): boolean {
-  if (program !== "adb") {
-    if (!/^\/[A-Za-z0-9._/-]+$/.test(program) || path.posix.basename(program) !== "adb" || program.split("/").includes("..")) {
-      return false;
-    }
-    if (!TRUSTED_ADB_EXECUTABLES[program]) {
-      try {
-        const realProgram = fs.realpathSync(program);
-        if (!TRUSTED_ADB_EXECUTABLES[realProgram] &&
-            (!TRUSTED_EXECUTABLE_DIRECTORIES.has(path.posix.dirname(realProgram)) ||
-             path.posix.basename(realProgram) !== "adb")) return false;
-      } catch {
-        return false;
-      }
+function resolvePathExecutable(name: string): string | undefined {
+  const pathValue = process.env.PATH;
+  if (!pathValue) return undefined;
+  const entries = pathValue.split(path.delimiter);
+  // Native Bash may use a different cwd from this extension process. Without
+  // that cwd, relative and empty entries cannot be validated against the hit.
+  if (entries.some((entry) => !path.isAbsolute(entry))) return undefined;
+  for (const entry of entries) {
+    const candidate = path.join(entry, name);
+    try {
+      if (!fs.statSync(candidate).isFile()) continue;
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // Shell PATH lookup continues past missing and non-executable entries.
     }
   }
+  return undefined;
+}
+
+function isTrustedAdbExecutable(program: string): boolean {
+  const candidate = program.includes("/") ? program : resolvePathExecutable(program);
+  if (!candidate) return false;
+  try {
+    const realProgram = fs.realpathSync(candidate);
+    const explicitlyTrusted = TRUSTED_ADB_EXECUTABLES[realProgram] === true;
+    if (!explicitlyTrusted &&
+        (!TRUSTED_EXECUTABLE_DIRECTORIES.has(path.posix.dirname(realProgram)) ||
+         path.posix.basename(realProgram) !== "adb")) return false;
+    const stat = fs.statSync(realProgram);
+    if (!stat.isFile() || (stat.mode & 0o111) === 0 || (stat.mode & 0o022) !== 0) return false;
+    if (process.getuid?.() === stat.uid && (stat.mode & 0o200) !== 0) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validPrivateAdbCleanup(program: string, args: string[]): boolean {
+  if (program !== "adb" &&
+      (!/^\/[A-Za-z0-9._/-]+$/.test(program) || path.posix.basename(program) !== "adb" || program.split("/").includes(".."))) {
+    return false;
+  }
+  if (!isTrustedAdbExecutable(program)) return false;
   const socket = args.length === 3 && args[0] === "-L" && args[2] === "kill-server"
     ? args[1]
-    : args.length === 2 && args[1] === "kill-server" && args[0].startsWith("-L=")
-      ? args[0].slice(3)
-      : undefined;
+    : undefined;
   const prefix = "localfilesystem:/tmp/";
   if (!socket?.startsWith(prefix) || !socket.endsWith(".sock")) return false;
   const segments = socket.slice(prefix.length).split("/");

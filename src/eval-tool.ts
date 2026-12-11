@@ -9,7 +9,7 @@
  * retained kernels, output truncation and cancellation semantics.
  */
 import * as path from "node:path";
-import { isSelfPrivilegeWriteTarget, isWithinDirectory, resolveFilesystemPathCandidates, semanticPathCandidates } from "./paths.ts";
+import { isSelfPrivilegeWriteTarget, isWithinDirectory, resolveFilesystemPathCandidates, resolveStrictPathRoots, semanticPathCandidates } from "./paths.ts";
 
 import type { ExtensionCtx, AgentToolResult, HostToolInfo, ZodLike } from "./types";
 import { canAskUser } from "./approval.ts";
@@ -109,6 +109,7 @@ export class EvalToolGate extends ToolGate {
       sessionCwd,
       this.hostToolContext(),
       canAskUser(ctx),
+      this.deps.config.strictPaths,
     );
     const writeTargets = extractEvalWriteTargets(subject, language);
     const hostToolTargets = writeTargets.hostToolTargets ?? [];
@@ -165,6 +166,7 @@ export class EvalToolGate extends ToolGate {
       behaviors.add("eval-host-tool-invocation");
     }
 
+    const strictRoots = resolveStrictPathRoots(this.deps.config.strictPaths, sessionCwd);
     for (const target of writeTargets.paths) {
       const candidates = writeCwds.flatMap((writeCwd) =>
         semanticPathCandidates(target, writeCwd),
@@ -178,11 +180,8 @@ export class EvalToolGate extends ToolGate {
         behaviors.add("self-privilege-tamper");
         hardBlocked = true;
       }
-      if (this.deps.config.strictPaths.some((root) => {
-        const roots = semanticPathCandidates(root, sessionCwd);
-        return candidates.some((candidate) => roots.some((strictRoot) =>
-          isWithinDirectory(candidate, strictRoot)));
-      })) {
+      if (candidates.some((candidate) =>
+        strictRoots.some((strictRoot) => isWithinDirectory(candidate, strictRoot)))) {
         behaviors.add("strict-path-write");
         requiresConfirmation = true;
       }

@@ -64,7 +64,8 @@ export interface SmartApproveConfig {
   /** Behavior ids removed from detection results so commands that only
    *  match these routine operations pass without dialog or LLM review. */
   autoAllowBehaviors: string[];
-  /** Directory trees whose confirmed write targets always hard-block. */
+  /** Directory trees whose statically confirmed writes require one-time human
+   *  confirmation. Relative roots use the session cwd; ~ expands to its home. */
   strictPaths: string[];
 }
 

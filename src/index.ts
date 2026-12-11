@@ -19,7 +19,7 @@ import type {
 import { Logger } from "./logger";
 import { detectLang, getI18n, makeLabel } from "./i18n";
 import type { Lang } from "./i18n";
-import { ProtectedPathMatcher, isSelfPrivilegeWriteTarget, isWithinDirectory, resolveFilesystemPathCandidates, semanticPathCandidates } from "./paths";
+import { ProtectedPathMatcher, isSelfPrivilegeWriteTarget, isWithinDirectory, resolveFilesystemPathCandidates, resolveStrictPathRoots, semanticPathCandidates } from "./paths";
 import { isSystemSensitiveWriteTarget } from "./behaviors";
 import { ConfigStore } from "./config";
 import { AllowList, resolveApprovalProfile } from "./allowlist";
@@ -60,10 +60,21 @@ function findNativeTool(tools: HostToolInfo[] | undefined, name: string): HostTo
   return tools?.find((tool) => tool.name === name && tool.sourceInfo?.source === "builtin");
 }
 
+/** Match OMP 18.13.3 write/edit hashline headers without rewriting malformed paths. */
+function unwrapHashlineHeaderPath(targetPath: string): string {
+  const trimmed = targetPath.trimEnd();
+  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return targetPath;
+  const inner = trimmed.slice(1, -1);
+  const tag = /#[0-9A-Fa-f]{4}$/.exec(inner);
+  const pathPart = tag ? inner.slice(0, tag.index) : inner;
+  if (!pathPart || !tag && pathPart.includes("#")) return targetPath;
+  return pathPart;
+}
+
 function collectProtectedTargets(event: ToolCallEvent): string[] {
   const targets = new Set<string>();
   const add = (value: unknown): void => {
-    if (typeof value === "string" && value.trim()) targets.add(value.trim());
+    if (typeof value === "string" && value.trim()) targets.add(unwrapHashlineHeaderPath(value.trim()));
   };
 
   add(event.input.path);
@@ -458,11 +469,10 @@ class SmartApprove {
       (target) => !/^(?:proc|xd|agent|out):\/\//i.test(target),
     );
     const selfPrivilegePaths = targets.filter((target) => isSelfPrivilegeWriteTarget(target, cwd));
-    const strictPaths = targets.filter((target) => this.configStore.config.strictPaths.some((root) => {
-      const roots = semanticPathCandidates(root, cwd);
-      return semanticPathCandidates(target, cwd).some((candidate) =>
-        roots.some((strictRoot) => isWithinDirectory(candidate, strictRoot)));
-    }));
+    const strictRoots = resolveStrictPathRoots(this.configStore.config.strictPaths, cwd);
+    const strictPaths = targets.filter((target) =>
+      semanticPathCandidates(target, cwd).some((candidate) =>
+        strictRoots.some((strictRoot) => isWithinDirectory(candidate, strictRoot))));
     const hardBlockedPaths = [...new Set([
       ...selfPrivilegePaths,
       ...targets.filter((target) => isSystemSensitiveWriteTarget(target, cwd)),

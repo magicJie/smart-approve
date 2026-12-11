@@ -435,6 +435,22 @@ export function expandHomeLiteral(value: string, home: string): string | undefin
   return expanded.split(placeholder).join(home) || undefined;
 }
 
+/** Resolve configured strict directory roots once for every tool surface.
+ *  Relative entries use the session cwd; ~ and $HOME use the session home.
+ *  Dynamic/glob roots cannot authorize a static match. */
+export function resolveStrictPathRoots(
+  roots: readonly string[],
+  sessionCwd: string,
+  home = process.env.HOME || os.homedir(),
+): string[] {
+  return roots.flatMap((root) => {
+    const expanded = expandHomeLiteral(root, home);
+    return expanded === undefined
+      ? []
+      : semanticPathCandidates(expanded, sessionCwd, { expandHome: false });
+  });
+}
+
 /** Approval-control writes are hard-blocked independently of user globs. */
 export function isSelfPrivilegeWriteTarget(
   target: string,

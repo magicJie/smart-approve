@@ -908,6 +908,119 @@ test("direct file tools require one-time attended strictPaths confirmation in au
   });
 });
 
+test("OMP write hashline targets are unwrapped before every path policy", async () => {
+  await withTemporaryHome(async (home) => {
+    fs.writeFileSync(
+      path.join(home, ".omp", "agent", "smart-approve.json"),
+      JSON.stringify({
+        mode: "auto",
+        autoOnBlock: "block",
+        strictPaths: ["/data/sre-bsj"],
+        protectedPaths: [".env"],
+      }),
+    );
+    const host = makeHost([
+      builtin("bash", { native: "bash" }),
+      builtin("eval", { native: "eval" }),
+      builtin("write", { native: "write" }),
+    ]);
+    smartApprove(host.api);
+    const ctx = makeContext(host.delegated, host.notices, true);
+    await host.initialize(ctx);
+    let dialogCalls = 0;
+    ctx.ui.select = async (_title: string, choices: string[]) => {
+      dialogCalls++;
+      return choices[0];
+    };
+    const callHandler = host.handlers.get("tool_call")!.at(-1)!;
+    for (const target of ["[/data/sre-bsj/.smoke#A1b2]", "[.env]"]) {
+      assert.equal(await callHandler(
+        { toolName: "write", input: { path: target, content: "x" } },
+        ctx,
+      ), undefined, target);
+    }
+    assert.equal(dialogCalls, 2, "strict and protected hashline paths require confirmation");
+
+    const hardBlocked = await callHandler(
+      { toolName: "write", input: { path: "[/etc/passwd#A1b2]", content: "x" } },
+      ctx,
+    );
+    if (!isBlocked(hardBlocked)) assert.fail("expected hashline system write to be hard-blocked");
+    assert.match(hardBlocked.reason, /^\[HARD_BLOCK]/);
+    assert.equal(dialogCalls, 2);
+
+    ctx.hasUI = false;
+    const headless = await callHandler(
+      { toolName: "write", input: { path: "[/data/sre-bsj/.smoke#A1b2]", content: "x" } },
+      ctx,
+    );
+    if (!isBlocked(headless)) assert.fail("expected headless hashline strict write to be blocked");
+    assert.match(headless.reason, /^\[NEEDS_APPROVAL]/);
+    assert.equal(dialogCalls, 2);
+
+    assert.equal(await callHandler(
+      { toolName: "write", input: { path: "notes.md", content: "x" } },
+      ctx,
+    ), undefined);
+  });
+});
+
+test("relative and tilde strictPaths protect the same targets in Bash Eval and file tools", async () => {
+  await withTemporaryHome(async (home) => {
+    fs.writeFileSync(
+      path.join(home, ".omp", "agent", "smart-approve.json"),
+      JSON.stringify({ mode: "auto", autoOnBlock: "block", strictPaths: ["sandbox", "~/sandbox"] }),
+    );
+    const host = makeHost([
+      builtin("bash", { native: "bash" }),
+      builtin("eval", { native: "eval" }),
+      builtin("write", { native: "write" }),
+    ]);
+    smartApprove(host.api);
+    const ctx = makeContext(host.delegated, host.notices, true);
+    await host.initialize(ctx);
+    const bashTool = host.registered.find((tool) => tool.name === "bash")!;
+    const evalTool = host.registered.find((tool) => tool.name === "eval")!;
+    const callHandler = host.handlers.get("tool_call")!.at(-1)!;
+    let dialogCalls = 0;
+    ctx.ui.select = async (_title: string, choices: string[]) => {
+      dialogCalls++;
+      return choices[0];
+    };
+
+    let sequence = 0;
+    for (const target of ["/work/project/sandbox/.smoke", path.join(home, "sandbox", ".smoke")]) {
+      const bashResult = await bashTool.execute(
+        `bash-${sequence++}`,
+        { command: `touch ${target}` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(bashResult.content[0].text, "native result", `Bash ${target}`);
+      const evalResult = await evalTool.execute(
+        `eval-${sequence++}`,
+        { language: "js", code: `await write(${JSON.stringify(target)}, 'x')` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(evalResult.content[0].text, "native result", `Eval ${target}`);
+      assert.equal(await callHandler(
+        { toolName: "write", input: { path: target, content: "x" } },
+        ctx,
+      ), undefined, `file tool ${target}`);
+    }
+    assert.equal(dialogCalls, 6, "every tool confirms both relative and tilde roots");
+
+    assert.equal(await callHandler(
+      { toolName: "write", input: { path: "/work/project/other/.smoke", content: "x" } },
+      ctx,
+    ), undefined);
+    assert.equal(dialogCalls, 6, "an unrelated path stays uninterrupted");
+  });
+});
+
 test("direct file tools apply a root strictPath to descendants", async () => {
   await withTemporaryHome(async (home) => {
     fs.writeFileSync(
@@ -988,6 +1101,18 @@ test("shell and Eval proc stdin reuse the complete strictPaths confirmation matr
       {
         name: "Eval",
         event: { toolName: "write", input: { path: "proc://strict-python", content: "open('/data/sre-bsj/.smoke', 'w')" } },
+      },
+      {
+        name: "Eval subprocess",
+        event: { toolName: "write", input: { path: "proc://strict-python", content: "subprocess.run(['touch', '/data/sre-bsj/.smoke'])" } },
+      },
+      {
+        name: "Eval shell magic",
+        event: { toolName: "write", input: { path: "proc://strict-python", content: "!touch /data/sre-bsj/.smoke" } },
+      },
+      {
+        name: "Eval magic after unresolved cwd",
+        event: { toolName: "write", input: { path: "proc://strict-python", content: "!cd $D\n!touch /data/sre-bsj/.smoke" } },
       },
     ];
     for (const item of cases) {
