@@ -22,6 +22,7 @@ import type {
 } from "./types";
 import type { ApprovalDeps } from "./approval";
 import { ApprovalFlow } from "./approval";
+import { DecisionRecorder, formatDecisionToast } from "./decision";
 
 export type {
   AllowListLike,
@@ -48,11 +49,13 @@ export type ToolUpdateCallback =
 
 export abstract class ToolGate {
   private readonly approval: ApprovalFlow;
+  private readonly decisions: DecisionRecorder;
 
   // Public so concrete gates can be constructed by the orchestrator and
   // tests; the class is abstract, so it cannot be instantiated directly.
   constructor(protected readonly deps: GateDeps) {
     this.approval = new ApprovalFlow(deps);
+    this.decisions = new DecisionRecorder(deps.pi, deps.logger);
   }
 
   // ── Tool identity (per concrete gate) ──────────────────────────────
@@ -145,6 +148,15 @@ export abstract class ToolGate {
     // verdict, mode, or memory choice can override them.
     if (analysis.hardBlocked) {
       logger.log(`${this.toolName}: hard-blocked (${label})`);
+      this.decisions.recordDecision(ctx, {
+        tool: this.toolName,
+        decision: "hard_block",
+        reason: label,
+        behaviors: analysis.labels.map((item) => item[lang] || item.en),
+        subject,
+        cwd: effectiveCwd,
+      });
+      ctx.ui.notify?.(formatDecisionToast(label, subject), "warning");
       return {
         allowed: false,
         result: {

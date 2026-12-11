@@ -11,6 +11,7 @@ import { BashToolGate } from "./bash-tool.ts";
 import { EvalToolGate } from "./eval-tool.ts";
 import type { GateDeps, ToolGate } from "./gate.ts";
 import { RewriteTracker } from "./rewrite-tracker.ts";
+import type { DecisionRecord } from "./decision.ts";
 
 const workerEnvironment = Object.fromEntries(["OMP_UNATTENDED", "OMP_SESSION_ROLE", "ORCA_DISPATCH_ID", "ORCA_TASK_ID"].map((key) => [key, process.env[key]]));
 for (const key of Object.keys(workerEnvironment)) delete process.env[key];
@@ -37,11 +38,30 @@ interface HarnessOptions {
   analyzeResult?: ModelDecision | null;
   lang?: Lang;
 }
-function makeHarness(configOverrides: Partial<SmartApproveConfig> = {}, opts: HarnessOptions = {}) {
+interface TestHarness {
+  calls: {
+    delegate: number;
+    analyze: number;
+    allowChecks: number;
+    dialogs: number;
+    session: number;
+    permanent: number;
+    bodies: string[];
+    notifications: string[];
+    notificationLevels: string[];
+    decisions: DecisionRecord[];
+    logs: string[];
+  };
+  selectResult: string | undefined;
+  deps: GateDeps;
+  ctx: ExtensionCtx;
+}
+function makeHarness(configOverrides: Partial<SmartApproveConfig> = {}, opts: HarnessOptions = {}): TestHarness {
   const config = makeConfig(configOverrides);
   const calls = {
     delegate: 0, analyze: 0, allowChecks: 0, dialogs: 0, session: 0, permanent: 0,
     bodies: [] as string[], notifications: [] as string[],
+    notificationLevels: [] as string[], decisions: [] as DecisionRecord[], logs: [] as string[],
   };
   const remembered = new Set<string>();
   const harness = {
@@ -66,7 +86,12 @@ function makeHarness(configOverrides: Partial<SmartApproveConfig> = {}, opts: Ha
     },
     policy: new AutoDecisionPolicy(config),
     rewriteTracker: new RewriteTracker(),
-    logger: { log: () => undefined },
+    logger: { log: (message) => { calls.logs.push(message); } },
+    pi: {
+      appendEntry: (customType, data) => {
+        if (customType === "smart-approve") calls.decisions.push(data as DecisionRecord);
+      },
+    },
     lang: opts.lang ?? "en",
     t: getI18n(opts.lang ?? "en"),
     protectedPathMatcher: {
@@ -82,7 +107,10 @@ function makeHarness(configOverrides: Partial<SmartApproveConfig> = {}, opts: Ha
       confirm: async (_title, body) => { calls.dialogs++; calls.bodies.push(body); return true; },
       select: async (_title, _choices) => { calls.dialogs++; calls.bodies.push(_title); return harness.selectResult; },
       setStatus: () => undefined,
-      notify: (text) => { calls.notifications.push(text); },
+      notify: (text, level) => {
+        calls.notifications.push(text);
+        calls.notificationLevels.push(level);
+      },
     },
     invokeTool: async () => {
       calls.delegate++;
@@ -91,7 +119,7 @@ function makeHarness(configOverrides: Partial<SmartApproveConfig> = {}, opts: Ha
   };
   return harness;
 }
-function run(gate: new (deps: GateDeps) => ToolGate, h: ReturnType<typeof makeHarness>, params: unknown, signal?: AbortSignal): Promise<AgentToolResult> {
+function run(gate: new (deps: GateDeps) => ToolGate, h: TestHarness, params: unknown, signal?: AbortSignal): Promise<AgentToolResult> {
   return new gate(h.deps).execute(params, signal, undefined, h.ctx);
 }
 function code(result: AgentToolResult): string | undefined {
@@ -163,36 +191,39 @@ test("auto block maps allow, deny, and no verdict with zero dialogs", async () =
   assert.equal(unknown.calls.dialogs, 0);
 });
 
-test("model notifications use concise localized copy without placeholders or fallback labels", async () => {
+test("model allows stay silent and deny toasts use concise localized copy", async () => {
   const cases: Array<{
     lang: Lang;
     analysis: ModelDecision;
     command?: string;
-    expected: string;
+    expected: string | null;
     denyReason?: "deny_offtask" | "deny_severe";
     severe?: boolean;
   }> = [
-    { lang: "zh", analysis: { verdict: "allow", reason: "allow" }, expected: "[smart-approve] 模型自动放行" },
-    { lang: "en", analysis: { verdict: "allow", reason: "allow" }, expected: "[smart-approve] Auto-allowed by model" },
-    { lang: "zh", analysis: { verdict: "allow", reason: "任务明确授权" }, expected: "[smart-approve] 模型自动放行（任务明确授权）" },
-    { lang: "en", analysis: { verdict: "allow", reason: "Authorized by the task" }, expected: "[smart-approve] Auto-allowed by model (Authorized by the task)" },
-    { lang: "zh", analysis: { verdict: "deny_offtask", reason: "deny_offtask" }, expected: "[smart-approve] 模型拦截（偏离任务）", denyReason: "deny_offtask" },
-    { lang: "en", analysis: { verdict: "deny_offtask", reason: "deny_offtask" }, expected: "[smart-approve] Blocked by model (off-task)", denyReason: "deny_offtask" },
-    { lang: "zh", analysis: { verdict: "deny_offtask", reason: "与当前任务无关" }, expected: "[smart-approve] 模型拦截（偏离任务：与当前任务无关）", denyReason: "deny_offtask" },
-    { lang: "en", analysis: { verdict: "deny_offtask", reason: "Unrelated to the task" }, expected: "[smart-approve] Blocked by model (off-task: Unrelated to the task)", denyReason: "deny_offtask" },
-    { lang: "zh", analysis: { verdict: "deny_severe", reason: "deny_severe" }, expected: "[smart-approve] 模型拦截（高危越界）", denyReason: "deny_severe", severe: true },
-    { lang: "en", analysis: { verdict: "deny_severe", reason: "deny_severe" }, expected: "[smart-approve] Blocked by model (severe risk)", denyReason: "deny_severe", severe: true },
-    { lang: "zh", analysis: { verdict: "allow", reason: "仅写入已授权配置" }, command: "echo x > .env", expected: "[smart-approve] 模型自动放行（仅写入已授权配置）: 写入受保护文件" },
-    { lang: "en", analysis: { verdict: "allow", reason: "Authorized config write" }, command: "echo x > .env", expected: "[smart-approve] Auto-allowed by model (Authorized config write): Write to a protected file" },
+    { lang: "zh", analysis: { verdict: "allow", reason: "allow" }, expected: null },
+    { lang: "en", analysis: { verdict: "allow", reason: "allow" }, expected: null },
+    { lang: "zh", analysis: { verdict: "allow", reason: "任务明确授权" }, expected: null },
+    { lang: "en", analysis: { verdict: "allow", reason: "Authorized by the task" }, expected: null },
+    { lang: "zh", analysis: { verdict: "deny_offtask", reason: "deny_offtask" }, expected: "[smart-approve] 模型拦截：偏离任务 · git push -f", denyReason: "deny_offtask" },
+    { lang: "en", analysis: { verdict: "deny_offtask", reason: "deny_offtask" }, expected: "[smart-approve] Model block: off-task · git push -f", denyReason: "deny_offtask" },
+    { lang: "zh", analysis: { verdict: "deny_offtask", reason: "与当前任务无关" }, expected: "[smart-approve] 模型拦截：偏离任务 · git push -f", denyReason: "deny_offtask" },
+    { lang: "en", analysis: { verdict: "deny_offtask", reason: "Unrelated to the task" }, expected: "[smart-approve] Model block: off-task · git push -f", denyReason: "deny_offtask" },
+    { lang: "zh", analysis: { verdict: "deny_severe", reason: "deny_severe" }, expected: "[smart-approve] 模型拦截：高危越界 · git push -f", denyReason: "deny_severe", severe: true },
+    { lang: "en", analysis: { verdict: "deny_severe", reason: "deny_severe" }, expected: "[smart-approve] Model block: severe risk · git push -f", denyReason: "deny_severe", severe: true },
+    { lang: "zh", analysis: { verdict: "allow", reason: "仅写入已授权配置" }, command: "echo x > .env", expected: null },
+    { lang: "en", analysis: { verdict: "allow", reason: "Authorized config write" }, command: "echo x > .env", expected: null },
   ];
   for (const item of cases) {
     const h = makeHarness({ mode: "auto" }, { lang: item.lang, analyzeResult: item.analysis });
     const result = await run(BashToolGate, h, { command: item.command ?? "git push -f" });
-    assert.deepEqual(h.calls.notifications, [item.expected]);
-    assert.ok(!item.expected.includes("Native classifier selected"));
-    assert.ok(!item.expected.includes("deny_offtask: deny_offtask"));
-    assert.ok(!item.expected.includes(": 需要模型审查"));
-    assert.ok(!item.expected.includes(": Model review required"));
+    assert.deepEqual(h.calls.notifications, item.expected === null ? [] : [item.expected]);
+    if (item.expected !== null) {
+      assert.ok(!item.expected.includes("Native classifier selected"));
+      assert.ok(!item.expected.includes("deny_offtask: deny_offtask"));
+      assert.ok(!item.expected.includes(": 需要模型审查"));
+      assert.ok(!item.expected.includes(": Model review required"));
+      assert.ok(!item.expected.includes(item.analysis.reason === item.analysis.verdict ? "\n" : item.analysis.reason));
+    }
     if (item.denyReason) {
       assert.equal(result.content[0].text.split("\n")[0], item.expected);
       assert.deepEqual(result.details, {
@@ -206,8 +237,8 @@ test("model notifications use concise localized copy without placeholders or fal
 
 test("repeated rewrites use localized rewrite-limit copy", async () => {
   for (const item of [
-    { lang: "zh" as const, expected: "[smart-approve] 模型拦截（重写次数超限）" },
-    { lang: "en" as const, expected: "[smart-approve] Blocked by model (rewrite limit reached)" },
+    { lang: "zh" as const, expected: "[smart-approve] 模型拦截：重写次数超限 · rm -rf ./dist" },
+    { lang: "en" as const, expected: "[smart-approve] Model block: rewrite limit reached · rm -rf ./dist" },
   ]) {
     const h = makeHarness({ mode: "auto" }, {
       lang: item.lang,
@@ -222,12 +253,12 @@ test("repeated rewrites use localized rewrite-limit copy", async () => {
   }
 });
 
-test("legacy native reason placeholders stay out of model notifications", async () => {
+test("legacy native allow reasons stay silent", async () => {
   const h = makeHarness({ mode: "auto" }, {
     analyzeResult: { verdict: "allow", reason: "Native classifier selected allow" },
   });
   await run(BashToolGate, h, { command: "git push -f" });
-  assert.deepEqual(h.calls.notifications, ["[smart-approve] Auto-allowed by model"]);
+  assert.deepEqual(h.calls.notifications, []);
 });
 
 test("user-denied copy omits fallback labels and retains concrete labels", () => {
@@ -327,6 +358,7 @@ test("unattended autoInHeadless=false fails before model", async () => {
   assert.equal(code(result), "NEEDS_APPROVAL");
   assert.equal(h.calls.analyze, 0);
   assert.equal(h.calls.dialogs, 0);
+  assert.deepEqual(h.calls.notifications, []);
 });
 
 test("worker markers never open a dialog even with hasUI", async () => {
@@ -499,4 +531,163 @@ test("abort during interactive prompt neither executes nor remembers", async () 
   assert.equal(result.content[0].text, "(aborted)");
   assert.equal(h.calls.delegate, 0);
   assert.equal(h.calls.session + h.calls.permanent, 0);
+});
+
+test("all eight decisions write matching audit records and follow the toast contract", async () => {
+  const scenarios: Array<{
+    expected: DecisionRecord["decision"];
+    runScenario: () => Promise<{ h: TestHarness; result: AgentToolResult }>;
+    warning: boolean;
+    verify: (record: DecisionRecord, result: AgentToolResult) => void;
+  }> = [
+    {
+      expected: "allowlist", warning: false,
+      runScenario: async () => {
+        const h = makeHarness({}, { isAllowed: true });
+        return { h, result: await run(BashToolGate, h, { command: "git push -f" }) };
+      },
+      verify: (record) => assert.equal(record.verdict, undefined),
+    },
+    {
+      expected: "allow", warning: false,
+      runScenario: async () => {
+        const h = makeHarness({ mode: "auto" });
+        return { h, result: await run(BashToolGate, h, { command: "git push -f" }) };
+      },
+      verify: (record) => {
+        assert.equal(record.reason, "authorized test operation");
+        assert.equal(record.verdict, "allow");
+      },
+    },
+    {
+      expected: "rewrite", warning: false,
+      runScenario: async () => {
+        const h = makeHarness({ mode: "auto" }, { analyzeResult: {
+          verdict: "rewrite", reason: "too broad", rewrite_hint: "Use the exact path",
+        } });
+        return { h, result: await run(BashToolGate, h, { command: "rm -rf ./dist" }) };
+      },
+      verify: (record) => {
+        assert.equal(record.hint, "Use the exact path");
+        assert.equal(record.verdict, "rewrite");
+      },
+    },
+    {
+      expected: "deny", warning: true,
+      runScenario: async () => {
+        const h = makeHarness({ mode: "auto" }, { analyzeResult: {
+          verdict: "deny_severe", reason: "severe",
+        } });
+        return { h, result: await run(BashToolGate, h, { command: "git push -f" }) };
+      },
+      verify: (record) => {
+        assert.equal(record.reason, "deny_severe");
+        assert.equal(record.verdict, "deny_severe");
+        assert.equal(record.severe, true);
+      },
+    },
+    {
+      expected: "hard_block", warning: true,
+      runScenario: async () => {
+        const h = makeHarness();
+        return { h, result: await run(BashToolGate, h, { command: "rm -rf /" }) };
+      },
+      verify: (record) => assert.equal(record.reason, "Delete root or home"),
+    },
+    {
+      expected: "needs_approval", warning: true,
+      runScenario: async () => {
+        const h = makeHarness({ interactiveOnBlock: "block" });
+        return { h, result: await run(BashToolGate, h, { command: "git push -f" }) };
+      },
+      verify: (record) => assert.equal(record.reason, "interactive_block"),
+    },
+    {
+      expected: "user_allowed", warning: false,
+      runScenario: async () => {
+        const h = makeHarness();
+        h.selectResult = h.deps.t.sessionAllow;
+        return { h, result: await run(BashToolGate, h, { command: "git push -f" }) };
+      },
+      verify: (record) => assert.equal(record.remember, "session"),
+    },
+    {
+      expected: "user_denied", warning: false,
+      runScenario: async () => {
+        const h = makeHarness();
+        h.selectResult = h.deps.t.deny;
+        return { h, result: await run(BashToolGate, h, { command: "git push -f" }) };
+      },
+      verify: (_record, result) => assert.ok(result.content[0].text.includes("Command: git push -f")),
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const { h, result } = await scenario.runScenario();
+    assert.equal(h.calls.decisions.length, 1, scenario.expected);
+    const record = h.calls.decisions[0];
+    assert.equal(record.decision, scenario.expected);
+    assert.equal(record.v, 1);
+    assert.match(record.ts, /^\d{4}-\d{2}-\d{2}T/);
+    assert.equal(record.tool, "bash");
+    assert.equal(record.cwd, "/work/project");
+    assert.equal(record.sessionId, "gate-test-session");
+    if (scenario.expected === "hard_block") {
+      assert.deepEqual(record.behaviors, ["Delete root or home"]);
+    } else {
+      assert.equal(record.behaviors, undefined, "generic review placeholders are omitted");
+    }
+    assert.equal(h.calls.notifications.length, scenario.warning ? 1 : 0, scenario.expected);
+    assert.deepEqual(h.calls.notificationLevels, scenario.warning ? ["warning"] : []);
+    const logged = h.calls.logs.filter((line) => line.startsWith("decision "))
+      .map((line) => JSON.parse(line.slice("decision ".length)) as DecisionRecord);
+    assert.deepEqual(logged, [record], scenario.expected);
+    scenario.verify(record, result);
+  }
+});
+
+test("safe and empty subjects pass through without decision records", async () => {
+  for (const command of ["git status", "", "   \n\t"]) {
+    const h = makeHarness({ mode: "auto" });
+    const result = await run(BashToolGate, h, { command });
+    assert.equal(result.content[0].text, command.trim() ? "native-run" : "(no command)");
+    assert.deepEqual(h.calls.decisions, []);
+    assert.equal(h.calls.logs.some((line) => line.startsWith("decision ")), false);
+    assert.deepEqual(h.calls.notifications, []);
+  }
+});
+
+test("decision sink failures never change model approval", async () => {
+  const missing = makeHarness({ mode: "auto" });
+  missing.deps.pi = undefined;
+  assert.equal((await run(BashToolGate, missing, { command: "git push -f" })).content[0].text, "native-run");
+  assert.equal(missing.calls.logs.filter((line) => line.startsWith("decision ")).length, 1);
+
+  const throwingAppend = makeHarness({ mode: "auto" });
+  throwingAppend.deps.pi = { appendEntry: () => { throw new Error("session unavailable"); } };
+  assert.equal((await run(BashToolGate, throwingAppend, { command: "git push -f" })).content[0].text, "native-run");
+  assert.equal(throwingAppend.calls.logs.filter((line) => line.startsWith("decision ")).length, 1);
+
+  const throwingLog = makeHarness({ mode: "auto" });
+  throwingLog.deps.logger.log = (message) => {
+    if (message.startsWith("decision ")) throw new Error("disk full");
+  };
+  assert.equal((await run(BashToolGate, throwingLog, { command: "git push -f" })).content[0].text, "native-run");
+  assert.equal(throwingLog.calls.decisions.length, 1);
+});
+
+test("hard blocks and approval requirements use compact localized warnings", async () => {
+  for (const lang of ["zh", "en"] as const) {
+    const hard = makeHarness({}, { lang });
+    await run(BashToolGate, hard, { command: "rm -rf /" });
+    assert.deepEqual(hard.calls.notifications, [lang === "zh"
+      ? "[smart-approve] 删除根目录或家目录 · rm -rf /"
+      : "[smart-approve] Delete root or home · rm -rf /"]);
+
+    const approval = makeHarness({ interactiveOnBlock: "block" }, { lang });
+    await run(BashToolGate, approval, { command: "git push -f" });
+    assert.deepEqual(approval.calls.notifications, [lang === "zh"
+      ? "[smart-approve] 交互策略阻断 · git push -f"
+      : "[smart-approve] Blocked by interactive policy · git push -f"]);
+  }
 });

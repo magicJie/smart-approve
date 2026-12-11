@@ -30,6 +30,7 @@ import { BashToolGate, UNRESOLVED_CWD, collectCdTargets, isUnresolvedCwd } from 
 import { EvalToolGate } from "./eval-tool";
 import { extractEvalWriteTargets } from "./eval-analyzer";
 import { ApprovalFlow, clearApprovalSession } from "./approval";
+import { DecisionRecorder, formatDecisionToast } from "./decision";
 import {
   applyProcServiceMode,
   forgetProcService,
@@ -198,6 +199,7 @@ class SmartApprove {
   private readonly modelInvoker: ModelInvoker;
   private readonly policy: AutoDecisionPolicy;
   private readonly approvalFlow: ApprovalFlow;
+  private readonly decisionRecorder: DecisionRecorder;
   private readonly coverage: CoverageSummary;
   private readonly modeManager: ModeManager;
   private bashGate: BashToolGate | undefined;
@@ -225,6 +227,7 @@ class SmartApprove {
       this.configStore.config.rpcIdleTimeoutMs,
     );
     this.policy = new AutoDecisionPolicy(this.configStore.config);
+    this.decisionRecorder = new DecisionRecorder(this.pi, this.logger);
     this.approvalFlow = new ApprovalFlow({
       config: this.configStore.config,
       allowList: this.allowList,
@@ -232,6 +235,7 @@ class SmartApprove {
       modelInvoker: this.modelInvoker,
       policy: this.policy,
       logger: this.logger,
+      pi: this.pi,
       lang: this.lang,
       t: this.t,
     });
@@ -250,6 +254,7 @@ class SmartApprove {
       modelInvoker: this.modelInvoker,
       policy: this.policy,
       logger: this.logger,
+      pi: this.pi,
       lang: this.lang,
       t: this.t,
       protectedPathMatcher: this.pathMatcher,
@@ -479,6 +484,15 @@ class SmartApprove {
             "System-sensitive file or device writes are hard-blocked",
             "系统敏感文件或设备写入已拦截",
           );
+      const subject = hardBlockedPaths.join(", ");
+      this.decisionRecorder.recordDecision(ctx, {
+        tool: event.toolName,
+        decision: "hard_block",
+        reason: label[this.lang],
+        subject,
+        cwd,
+      });
+      ctx.ui.notify?.(formatDecisionToast(label[this.lang], subject), "warning");
       return {
         block: true,
         reason: `[HARD_BLOCK] ${label[this.lang]}\n${this.t.decisionSourceHardBlock}\n${this.t.filePath}: ${hardBlockedPaths.join("\n")}`,

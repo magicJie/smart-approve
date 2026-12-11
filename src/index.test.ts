@@ -14,6 +14,7 @@ import * as path from "node:path";
 import smartApprove from "./index.ts";
 import { detectLang, getI18n } from "./i18n.ts";
 import type { AgentToolResult, ExtensionAPI, ExtensionCtx, HostToolInfo, ToolDefinition } from "./types.ts";
+import type { DecisionRecord } from "./decision.ts";
 
 interface TestCallEvent {
   toolName: string;
@@ -35,6 +36,7 @@ interface HostHarness {
   commands: Map<string, { handler: (args: unknown, ctx: ExtensionCtx) => void | Promise<void> }>;
   delegated: Record<string, unknown>[];
   notices: string[];
+  entries: Array<{ customType: string; data: unknown }>;
   initialize: (ctx: ExtensionCtx) => Promise<void>;
 }
 
@@ -123,6 +125,7 @@ function makeHost(tools: HostToolInfo[], beforeHandlers: TestHandler[] = []): Ho
   const commands = new Map<string, { handler: (args: unknown, ctx: ExtensionCtx) => void | Promise<void> }>();
   const delegated: Record<string, unknown>[] = [];
   const notices: string[] = [];
+  const entries: Array<{ customType: string; data: unknown }> = [];
   let runtimeInitialized = false;
   const field = () => {
     const builder: { optional: () => unknown; describe: (text: string) => unknown } = {
@@ -142,6 +145,7 @@ function makeHost(tools: HostToolInfo[], beforeHandlers: TestHandler[] = []): Ho
     },
     exec: async () => ({ code: 0, stdout: "", stderr: "" }),
     registerTool: (tool: ToolDefinition) => registered.push(tool),
+    appendEntry: (customType: string, data: unknown) => entries.push({ customType, data }),
     getAllTools: () => {
       if (!runtimeInitialized) throw new Error("Extension runtime not initialized");
       return tools;
@@ -161,6 +165,7 @@ function makeHost(tools: HostToolInfo[], beforeHandlers: TestHandler[] = []): Ho
     commands,
     delegated,
     notices,
+    entries,
     initialize: async (ctx) => {
       runtimeInitialized = true;
       for (const handler of handlers.get("session_start") ?? []) await handler({}, ctx);
@@ -440,7 +445,11 @@ test("tool_call block reasons prefix unattended approval requirements", async ()
       ctx,
     );
     if (!isBlocked(protectedWrite)) assert.fail("expected protected-write block");
-    assert.match(protectedWrite.reason, /^\[NEEDS_APPROVAL\] /);
+    assert.match(protectedWrite.reason, /^\[NEEDS_APPROVAL] /);
+    const record = host.entries.at(-1)?.data as DecisionRecord;
+    assert.equal(record.decision, "needs_approval");
+    assert.equal(record.subject, ".env");
+    assert.ok(!JSON.stringify(record).includes("secret"));
   });
 });
 
@@ -853,16 +862,31 @@ test("direct file tools hard-block confirmed strictPaths targets", async () => {
     const ctx = makeContext(host.delegated, host.notices, true);
     await host.initialize(ctx);
     const callHandler = host.handlers.get("tool_call")!.at(-1)!;
-    const blocked = await callHandler(
-      { toolName: "write", input: { path: "/data/sre-bsj/.smoke", content: "x" } },
-      ctx,
-    );
-    if (!isBlocked(blocked)) assert.fail("expected strict path hard block");
-    assert.match(blocked.reason, /^\[HARD_BLOCK\]/);
+    const secret = "FILE_BODY_MUST_NOT_BE_RECORDED";
+    const cases = [
+      { toolName: "write", input: { path: "/data/sre-bsj/.smoke", content: secret } },
+      { toolName: "edit", input: { path: "/data/sre-bsj/.smoke", edits: [{ op: "update", diff: secret }] } },
+      { toolName: "apply_patch", input: { input: `*** Begin Patch\n*** Update File: /data/sre-bsj/.smoke\n@@\n+${secret}\n*** End Patch` } },
+    ];
+    for (const item of cases) {
+      const blocked = await callHandler(item, ctx);
+      if (!isBlocked(blocked)) assert.fail(`expected ${item.toolName} strict path hard block`);
+      assert.match(blocked.reason, /^\[HARD_BLOCK]/);
+      const entry = host.entries.at(-1);
+      assert.equal(entry?.customType, "smart-approve");
+      const record = entry?.data as DecisionRecord;
+      assert.equal(record.decision, "hard_block");
+      assert.equal(record.tool, item.toolName);
+      assert.equal(record.subject, "/data/sre-bsj/.smoke");
+      assert.ok(!JSON.stringify(record).includes(secret));
+      assert.equal(host.notices.at(-1), `[smart-approve] System-sensitive file or device writes are hard-blocked · /data/sre-bsj/.smoke`);
+    }
+    const count = host.entries.length;
     assert.equal(await callHandler(
-      { toolName: "write", input: { path: "notes.md", content: "x" } },
+      { toolName: "write", input: { path: "notes.md", content: secret } },
       ctx,
     ), undefined);
+    assert.equal(host.entries.length, count);
   });
 });
 
