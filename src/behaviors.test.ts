@@ -216,6 +216,21 @@ test("orca and sre L2 tables expose only read-only commands", () => {
   }
 });
 
+test("L2 admits only the new read-only diagnostics and safe shell options", () => {
+  for (const command of [
+    "orca skills get orchestration", "orca skills list",
+    "systemctl --user is-active orca-serve.service", "systemctl is-enabled orca-serve.service",
+    "systemctl show orca-serve.service", "systemctl cat orca-serve.service",
+    "systemctl list-units", "systemctl list-timers",
+    "command -v orca", "set -e", "set -u", "set -eu", "set -euo pipefail", "set -o pipefail",
+  ]) assert.equal(isFastAllow(command), true, command);
+  for (const command of [
+    "orca skills install x", "orca skills get", "command -v /tmp/x", "command -v '$COMMAND'",
+    "set -- foo", "set -x", "set -e foo", "kubectl --context get delete x",
+    "systemctl --user --no-pager status orca-serve.service",
+  ]) assert.equal(isFastAllow(command), false, command);
+});
+
 test("recursive read-only SSH allows depth one and literal commands only", () => {
   for (const command of [
     "ssh laptop 'git status'", "ssh -o BatchMode=yes -o ConnectTimeout=3 laptop 'rg foo | head'",

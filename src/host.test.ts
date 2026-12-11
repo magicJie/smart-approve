@@ -124,6 +124,10 @@ test("RPC prompt isolates the original command and requests only verdict JSON", 
     assert.ok(prompt.includes(`<<<COMMAND_DATA>>>\n${original}\n<<<END_COMMAND_DATA>>>`));
     assert.match(prompt, /comments.*untrusted|untrusted.*comments/i);
     assert.match(prompt, /deny_severe.*override|deny_severe.*always/i);
+    assert.ok(prompt.includes(`allow: ${translations.nativeDecision.allow}`));
+    assert.ok(prompt.includes(`deny_offtask: ${translations.nativeDecision.denyOfftask}`));
+    assert.match(prompt, /risky side effects/);
+    assert.match(prompt, /orchestration and receipt commands/);
     assert.doesNotMatch(prompt, /recommend|"risk"/);
   } finally {
     invoker.dispose();

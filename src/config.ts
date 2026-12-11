@@ -82,7 +82,7 @@ const DEFAULT_CONFIG: SmartApproveConfig = {
   protectedPaths: DEFAULT_PROTECTED_PATHS,
   llmAnalysis: true,
   rememberDecisions: true,
-  contextMaxChars: 3000,
+  contextMaxChars: 4000,
   analysisTimeoutMs: 10_000,
   rpcIdleTimeoutMs: 600_000,
   model: "@tiny",
