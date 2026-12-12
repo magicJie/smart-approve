@@ -9,7 +9,7 @@
  * retained kernels, output truncation and cancellation semantics.
  */
 import * as path from "node:path";
-import { isSelfPrivilegeWriteTarget, resolveFilesystemPathCandidates, semanticPathCandidates } from "./paths.ts";
+import { isSelfPrivilegeWriteTarget, isWithinDirectory, resolveFilesystemPathCandidates, resolveStrictPathRoots, semanticPathCandidates } from "./paths.ts";
 
 import type { ExtensionCtx, AgentToolResult, HostToolInfo, ZodLike } from "./types";
 import { canAskUser } from "./approval.ts";
@@ -21,7 +21,7 @@ import {
   type EvalHostToolContext,
 } from "./eval-analyzer.ts";
 import { makeLabel } from "./i18n.ts";
-import { isSensitiveWorkingDirectory, labelForBehavior } from "./behaviors.ts";
+import { isSensitiveWorkingDirectory, isSystemSensitiveWriteTarget, labelForBehavior } from "./behaviors.ts";
 import { isUnresolvedCwd, UNRESOLVED_CWD } from "./bash-tool.ts";
 
 /** Derive the Eval MCP surface from the live session-tool inventory.  OMP
@@ -109,6 +109,7 @@ export class EvalToolGate extends ToolGate {
       sessionCwd,
       this.hostToolContext(),
       canAskUser(ctx),
+      this.deps.config.strictPaths,
     );
     const writeTargets = extractEvalWriteTargets(subject, language);
     const hostToolTargets = writeTargets.hostToolTargets ?? [];
@@ -165,11 +166,11 @@ export class EvalToolGate extends ToolGate {
       behaviors.add("eval-host-tool-invocation");
     }
 
+    const strictRoots = resolveStrictPathRoots(this.deps.config.strictPaths, sessionCwd);
     for (const target of writeTargets.paths) {
       const candidates = writeCwds.flatMap((writeCwd) =>
         semanticPathCandidates(target, writeCwd),
       );
-      const normalizedCandidates = candidates.map((candidate) => candidate.replace(/\\/g, "/"));
       if (
         isSelfPrivilegeWriteTarget(target, unresolvedCwd ? sessionCwd : cwd) ||
         candidates.some((candidate) =>
@@ -178,22 +179,22 @@ export class EvalToolGate extends ToolGate {
       ) {
         behaviors.add("self-privilege-tamper");
         hardBlocked = true;
-      } else if (this.deps.config.strictPaths.some((root) => {
-        const roots = semanticPathCandidates(root, sessionCwd);
-        return candidates.some((candidate) => roots.some((strictRoot) =>
-          candidate === strictRoot || candidate.startsWith(`${strictRoot}/`)));
-      })) {
+      }
+      if (candidates.some((candidate) =>
+        strictRoots.some((strictRoot) => isWithinDirectory(candidate, strictRoot)))) {
         behaviors.add("strict-path-write");
-        hardBlocked = true;
-      } else if (
-        normalizedCandidates.some((normalized) =>
-          /^(?:\/private)?\/etc\/(?:passwd|shadow|gshadow|sudoers|hosts)(?:$|[./])|^\/(?:proc|sys)\//i.test(normalized) ||
-          /^\/dev\/(?:sd[a-z]\d*|nvme\d+(?:n\d+)?(?:p\d+)?|disk\d+(?:s\d+)?|hd[a-z]\d*|vd[a-z]\d*|xvd[a-z]\d*|mmcblk\d+(?:p\d+)?|mapper\/[^/]+|md\d+|sg\d+|st\d+|nst\d+)$/i.test(normalized)
+        requiresConfirmation = true;
+      }
+      if (
+        isSystemSensitiveWriteTarget(target, unresolvedCwd ? sessionCwd : cwd) ||
+        candidates.some((candidate) =>
+          isSystemSensitiveWriteTarget(candidate, unresolvedCwd ? sessionCwd : cwd)
         )
       ) {
         hardBlocked = true;
         hardBlockedBySystemWrite = true;
-      } else if (
+      }
+      if (
         this.deps.protectedPathMatcher?.isProtected(target, unresolvedCwd ? sessionCwd : cwd) ||
         candidates.some((candidate) =>
           this.deps.protectedPathMatcher?.isProtected(candidate, unresolvedCwd ? sessionCwd : cwd),

@@ -1581,6 +1581,7 @@ export class EvalCodeBehaviorAnalyzer {
     sessionCwd?: string,
     hostContext?: EvalHostToolContext,
     hasUI = true,
+    strictPaths: string[] = [],
   ): DangerAnalysis {
     const source = String(code ?? "");
     const withStrings = scrub(source, true);
@@ -1659,12 +1660,14 @@ export class EvalCodeBehaviorAnalyzer {
     );
     if (innerHardBlocked) found.add("reverse-shell-pivot");
     let shellPivot = false;
+    let innerRequiresConfirmation = false;
     const mergeInner = (inner: DangerAnalysis): void => {
       for (const behavior of inner.behaviors) {
         if (behavior === "sensitive-working-directory" || behavior === "model-review") continue;
         found.add(behavior);
       }
       if (inner.hardBlocked) innerHardBlocked = true;
+      if (inner.requiresConfirmation) innerRequiresConfirmation = true;
       if (inner.behaviors.includes("high-risk-shell-pivot")) shellPivot = true;
     };
 
@@ -1705,9 +1708,11 @@ export class EvalCodeBehaviorAnalyzer {
     for (const launch of launches) {
       applyCwdTo(launch.position);
       if (launch.magic) {
-        if (shellCwd !== undefined) {
-          mergeInner(analyzeBashOperation(launch.command, shellCwd, session, { hasUI }));
-        }
+        mergeInner(analyzeBashOperation(launch.command, shellCwd ?? base, session, {
+          hasUI,
+          strictPaths,
+          cwdKnown: shellCwd !== undefined,
+        }));
         for (const segment of splitShellSegments(launch.command)) {
           const leading = parseLeadingShellCwd(segment);
           if (leading.unresolved) {
@@ -1742,7 +1747,7 @@ export class EvalCodeBehaviorAnalyzer {
       // analysis so their own behaviors, hard blocks, headless shutdown
       // confirmations AND deny-tier verdicts survive the eval hop
       // (privileged-exec keeps its label for the LLM caution note).
-      mergeInner(analyzeBashOperation(launch.command, currentCwd, session, { hasUI }));
+      mergeInner(analyzeBashOperation(launch.command, currentCwd, session, { hasUI, strictPaths }));
     }
     // Trailing cwd operations still count toward the sensitive-cwd flag.
     applyCwdTo(Number.POSITIVE_INFINITY);
@@ -1768,6 +1773,7 @@ export class EvalCodeBehaviorAnalyzer {
       behaviors,
       labels,
       hardBlocked,
+      ...(innerRequiresConfirmation ? { requiresConfirmation: true } : {}),
     };
     // `%run` reads a file whose contents can change, an unresolved shell cwd
     // can make the same source target different paths, and a dynamic host-tool

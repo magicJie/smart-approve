@@ -86,7 +86,11 @@ export function resolveGateAction(input: {
   requiresConfirmation?: boolean;
 }): GateAction {
   const { config, canAsk, decision } = input;
-  if (input.requiresConfirmation && !canAsk) return { kind: "needs_approval", reason: "protected_no_ui" };
+  if (input.requiresConfirmation) {
+    return canAsk
+      ? { kind: "prompt", reason: "protected", severe: false, cacheable: false }
+      : { kind: "needs_approval", reason: "protected_no_ui" };
+  }
   if (!canAsk && !config.autoInHeadless) return { kind: "needs_approval", reason: "no_ui" };
   if (canAsk && config.mode === "interactive") {
     return config.interactiveOnBlock === "prompt"

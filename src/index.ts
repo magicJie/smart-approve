@@ -19,7 +19,8 @@ import type {
 import { Logger } from "./logger";
 import { detectLang, getI18n, makeLabel } from "./i18n";
 import type { Lang } from "./i18n";
-import { ProtectedPathMatcher, isSelfPrivilegeWriteTarget, resolveFilesystemPathCandidates, semanticPathCandidates } from "./paths";
+import { ProtectedPathMatcher, isSelfPrivilegeWriteTarget, isWithinDirectory, resolveFilesystemPathCandidates, resolveStrictPathRoots, semanticPathCandidates } from "./paths";
+import { isSystemSensitiveWriteTarget } from "./behaviors";
 import { ConfigStore } from "./config";
 import { AllowList, resolveApprovalProfile } from "./allowlist";
 import { SessionContextGatherer } from "./context";
@@ -59,10 +60,21 @@ function findNativeTool(tools: HostToolInfo[] | undefined, name: string): HostTo
   return tools?.find((tool) => tool.name === name && tool.sourceInfo?.source === "builtin");
 }
 
+/** Match OMP 18.13.3 write/edit hashline headers without rewriting malformed paths. */
+function unwrapHashlineHeaderPath(targetPath: string): string {
+  const trimmed = targetPath.trimEnd();
+  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return targetPath;
+  const inner = trimmed.slice(1, -1);
+  const tag = /#[0-9A-Fa-f]{4}$/.exec(inner);
+  const pathPart = tag ? inner.slice(0, tag.index) : inner;
+  if (!pathPart || !tag && pathPart.includes("#")) return targetPath;
+  return pathPart;
+}
+
 function collectProtectedTargets(event: ToolCallEvent): string[] {
   const targets = new Set<string>();
   const add = (value: unknown): void => {
-    if (typeof value === "string" && value.trim()) targets.add(value.trim());
+    if (typeof value === "string" && value.trim()) targets.add(unwrapHashlineHeaderPath(value.trim()));
   };
 
   add(event.input.path);
@@ -92,13 +104,6 @@ function collectProtectedTargets(event: ToolCallEvent): string[] {
   }
 
   return [...targets];
-}
-
-function isHardBlockedFileTarget(target: string, cwd: string): boolean {
-  return semanticPathCandidates(target, cwd).some((candidate) =>
-    /^(?:\/private)?\/etc\/(?:passwd|shadow|sudoers|hosts)(?:$|[./])/i.test(candidate) ||
-    /^\/dev\/(?:sd[a-z]\d*|nvme\d+(?:n\d+)?(?:p\d+)?|disk\d+(?:s\d+)?|hd[a-z]\d*|vd[a-z]\d*|xvd[a-z]\d*|mmcblk\d+(?:p\d+)?|mapper\/[^/]+|md\d+|sg\d+|st\d+|nst\d+)$/i.test(candidate)
-  );
 }
 
 const MAX_REVIEW_CHANGE_CHARS = 4000;
@@ -464,15 +469,13 @@ class SmartApprove {
       (target) => !/^(?:proc|xd|agent|out):\/\//i.test(target),
     );
     const selfPrivilegePaths = targets.filter((target) => isSelfPrivilegeWriteTarget(target, cwd));
-    const strictPaths = targets.filter((target) => this.configStore.config.strictPaths.some((root) => {
-      const roots = semanticPathCandidates(root, cwd);
-      return semanticPathCandidates(target, cwd).some((candidate) =>
-        roots.some((strictRoot) => candidate === strictRoot || candidate.startsWith(`${strictRoot}/`)));
-    }));
+    const strictRoots = resolveStrictPathRoots(this.configStore.config.strictPaths, cwd);
+    const strictPaths = targets.filter((target) =>
+      semanticPathCandidates(target, cwd).some((candidate) =>
+        strictRoots.some((strictRoot) => isWithinDirectory(candidate, strictRoot))));
     const hardBlockedPaths = [...new Set([
       ...selfPrivilegePaths,
-      ...strictPaths,
-      ...targets.filter((target) => isHardBlockedFileTarget(target, cwd)),
+      ...targets.filter((target) => isSystemSensitiveWriteTarget(target, cwd)),
     ])];
     if (hardBlockedPaths.length > 0) {
       const label = selfPrivilegePaths.length > 0
@@ -499,9 +502,9 @@ class SmartApprove {
       };
     }
     const protectedPaths = targets.filter((target) => this.pathMatcher.isProtected(target, cwd));
-    if (protectedPaths.length === 0) return;
+    const needsReview = [...new Set([...protectedPaths, ...strictPaths])];
+    if (needsReview.length === 0) return;
 
-    const needsReview = protectedPaths;
     const t = this.t;
     const targetLabel = needsReview.join("\n");
     const title = t.confirmPathTitle(

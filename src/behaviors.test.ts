@@ -20,7 +20,8 @@ function review(command: string): void {
 test("L1 preserves mv sources and explicit output targets with semantic path resolution", () => {
   hard("mv /etc/example /tmp/example", "delete-sys-dir");
   const sorted = analyzeCommand("sort -o /data/sre-bsj/out /tmp/input", { strictPaths: ["/data/sre-bsj"] });
-  assert.equal(sorted.hardBlocked, true);
+  assert.equal(sorted.hardBlocked, false);
+  assert.equal(sorted.requiresConfirmation, true);
   assert.ok(sorted.behaviors.includes("strict-path-write"));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-strict-link-"));
   try {
@@ -29,7 +30,8 @@ test("L1 preserves mv sources and explicit output targets with semantic path res
     const alias = path.join(root, "alias");
     fs.symlinkSync(strict, alias, "dir");
     const linked = analyzeCommand(`touch ${path.join(alias, ".smoke")}`, { strictPaths: [strict] });
-    assert.equal(linked.hardBlocked, true);
+    assert.equal(linked.hardBlocked, false);
+    assert.equal(linked.requiresConfirmation, true);
     assert.ok(linked.behaviors.includes("strict-path-write"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -40,10 +42,12 @@ test("L1 preserves heredoc declaration tails and mv source writes", () => {
   hard("cat <<EOF > /etc/shadow\nbody\nEOF", "write-system-credential");
   hard("cat <<EOF | tee /etc/shadow\nbody\nEOF", "write-system-credential");
   const strictMove = analyzeCommand("mv /data/sre-bsj/source /tmp/destination", { strictPaths: ["/data/sre-bsj"] });
-  assert.equal(strictMove.hardBlocked, true);
+  assert.equal(strictMove.hardBlocked, false);
+  assert.equal(strictMove.requiresConfirmation, true);
   assert.ok(strictMove.behaviors.includes("strict-path-write"));
   const strictHeredoc = analyzeCommand("cat <<EOF > /data/sre-bsj/out\nbody\nEOF", { strictPaths: ["/data/sre-bsj"] });
-  assert.equal(strictHeredoc.hardBlocked, true);
+  assert.equal(strictHeredoc.hardBlocked, false);
+  assert.equal(strictHeredoc.requiresConfirmation, true);
   assert.ok(strictHeredoc.behaviors.includes("strict-path-write"));
   for (const command of [
     "mv -f /data/sre-bsj/a /tmp/b",
@@ -51,7 +55,8 @@ test("L1 preserves heredoc declaration tails and mv source writes", () => {
     "ln -f /tmp/a /data/sre-bsj/b",
   ]) {
     const analysis = analyzeCommand(command, { strictPaths: ["/data/sre-bsj"] });
-    assert.equal(analysis.hardBlocked, true, command);
+    assert.equal(analysis.hardBlocked, false, command);
+    assert.equal(analysis.requiresConfirmation, true, command);
     assert.ok(analysis.behaviors.includes("strict-path-write"), command);
   }
   hard("rm -f /", "delete-root-or-home");
@@ -109,11 +114,37 @@ test("L1 shell and remote execution disasters", () => {
 test("L1 block device rule blocks writes but not queries", () => {
   for (const command of [
     "mkfs.ext4 /dev/sda", "fdisk /dev/sda", "parted /dev/sda mklabel gpt",
-    "wipefs /dev/sda", "dd if=/dev/zero of=/dev/sda", "echo x > /dev/sda", "tee /dev/sda",
+    "wipefs /dev/sda", "dd if=/dev/zero of=/dev/sda", "echo x > /dev/sda", "echo x > /dev/st0", "tee /dev/sda",
   ]) hard(command, "block-device-write-or-format");
+  for (const command of ["echo x > /dev/stdout", "echo x > /dev/stderr", "echo x > /dev/starship"]) {
+    assert.equal(analyzeCommand(command).hardBlocked, false, command);
+  }
+  for (const target of ["/dev/loop0p1", "/dev/md127p1", "/dev/sdaa", "/dev/vdb", "/dev/xvdz"]) {
+    const analysis = analyzeCommand(`echo x > ${target}`, { strictPaths: ["/dev"] });
+    assert.equal(analysis.hardBlocked, true, target);
+    assert.ok(analysis.behaviors.includes("block-device-write-or-format"), target);
+  }
   for (const command of ["lsblk", "blkid", "fdisk -l", "fdisk -l /dev/sda", "parted /dev/sda print"]) {
     assert.equal(analyzeCommand(command).hardBlocked, false, command);
     assert.equal(isFastAllow(command), command !== "parted /dev/sda print");
+  }
+});
+
+test("L1 hard-blocks the complete mmcblk family before strict-path confirmation", () => {
+  for (const target of [
+    "/dev/mmcblk0",
+    "/dev/mmcblk0p1",
+    "/dev/mmcblk0boot0",
+    "/dev/mmcblk0boot1",
+    "/dev/mmcblk0rpmb",
+  ]) {
+    const analysis = analyzeCommand(`echo x > ${target}`, { strictPaths: ["/dev"] });
+    assert.equal(analysis.hardBlocked, true, target);
+    assert.ok(analysis.behaviors.includes("block-device-write-or-format"), target);
+    assert.ok(analysis.behaviors.includes("strict-path-write"), target);
+  }
+  for (const target of ["/dev/mmcblk0boot", "/dev/mmcblk0rpmb1", "/dev/mmcblk0p"]) {
+    assert.equal(analyzeCommand(`echo x > ${target}`).hardBlocked, false, target);
   }
 });
 
@@ -156,11 +187,12 @@ test("L1 shutdown and reboot commands hard block", () => {
   }
 });
 
-test("strictPaths blocks only confirmed write targets", () => {
+test("strictPaths requires confirmation only for confirmed write targets", () => {
   const options = { cwd: "/workspace", strictPaths: ["/data/sre-bsj"] };
   for (const command of ["touch /data/sre-bsj/.smoke", "echo x > /data/sre-bsj/file", "cp x /data/sre-bsj/file"]) {
     const result = analyzeCommand(command, options);
-    assert.equal(result.hardBlocked, true, command);
+    assert.equal(result.hardBlocked, false, command);
+    assert.equal(result.requiresConfirmation, true, command);
     assert.ok(result.behaviors.includes("strict-path-write"));
   }
   const dynamic = analyzeCommand("touch \"$TARGET\"", options);
@@ -170,6 +202,14 @@ test("strictPaths blocks only confirmed write targets", () => {
   assert.equal(unknown.hardBlocked, false);
   assert.equal(unknown.evidence?.strictPathHint, true);
   assert.equal(analyzeCommand("cd /data/sre-bsj && ls", options).hardBlocked, false);
+});
+
+test("L2 never allows ADB cleanup, including private temporary sockets", () => {
+  for (const command of [
+    "adb -L localfilesystem:/tmp/smart-approve-private/adb.sock kill-server",
+    "/data/build/android-toolchain/android-sdk/platform-tools/adb -L localfilesystem:/tmp/smart-approve-private/adb.sock kill-server",
+    "adb kill-server",
+  ]) assert.equal(isFastAllow(command), false, command);
 });
 
 test("L2 allows simple read-only pipelines and exact null/fd redirections", () => {

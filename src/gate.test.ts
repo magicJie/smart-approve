@@ -162,6 +162,31 @@ test("L1 hard blocks return HARD_BLOCK before every collaborator", async () => {
   }
 });
 
+test("private temporary ADB cleanup uses L3 and shared cleanup remains subject to denial", async () => {
+  for (const command of [
+    "adb -L localfilesystem:/tmp/smart-approve-private/adb.sock kill-server",
+    "/data/build/android-toolchain/android-sdk/platform-tools/adb -L localfilesystem:/tmp/smart-approve-private/adb.sock kill-server",
+  ]) {
+    const h = makeHarness(
+      { mode: "auto", autoOnBlock: "block" },
+      { analyzeResult: { verdict: "allow", reason: "current-task private cleanup" } },
+    );
+    const result = await run(BashToolGate, h, { command });
+    assert.equal(result.content[0].text, "native-run", command);
+    assert.equal(h.calls.analyze, 1, command);
+    assert.equal(h.calls.dialogs, 0, command);
+  }
+
+  const shared = makeHarness(
+    { mode: "auto", autoOnBlock: "block" },
+    { analyzeResult: { verdict: "deny_offtask", reason: "off task" } },
+  );
+  const result = await run(BashToolGate, shared, { command: "adb kill-server" });
+  assert.equal(code(result), "DENY");
+  assert.equal(shared.calls.analyze, 1);
+  assert.equal(shared.calls.dialogs, 0);
+});
+
 test("interactive prompt skips model and interactive block skips both model and dialog", async () => {
   const prompted = makeHarness();
   prompted.selectResult = prompted.deps.t.allowOnce;
@@ -215,7 +240,9 @@ test("model allows stay silent and deny toasts use concise localized copy", asyn
   ];
   for (const item of cases) {
     const h = makeHarness({ mode: "auto" }, { lang: item.lang, analyzeResult: item.analysis });
+    if (item.command) h.selectResult = h.deps.t.allowOnce;
     const result = await run(BashToolGate, h, { command: item.command ?? "git push -f" });
+    assert.equal(h.calls.analyze, item.command ? 0 : 1);
     assert.deepEqual(h.calls.notifications, item.expected === null ? [] : [item.expected]);
     if (item.expected !== null) {
       assert.ok(!item.expected.includes("Native classifier selected"));
@@ -382,27 +409,150 @@ test("unattended autoInHeadless=true uses model without prompts", async () => {
   assert.equal(code(await run(BashToolGate, denied, { command: "git push -f" })), "DENY");
 });
 
-test("strictPaths blocks confirmed Bash and Eval writes but dynamic targets reach L3", async () => {
-  const bash = makeHarness({ mode: "auto", strictPaths: ["/data/sre-bsj"] });
-  assert.equal(code(await run(BashToolGate, bash, { command: "touch /data/sre-bsj/.smoke" })), "HARD_BLOCK");
-  assert.equal(bash.calls.analyze, 0);
+const strictWriteCases = [
+  { gate: BashToolGate, params: { command: "touch /data/sre-bsj/.smoke" } },
+  { gate: BashToolGate, params: { command: "echo x > /data/sre-bsj/.smoke" } },
+  { gate: BashToolGate, params: { command: "cp /tmp/source /data/sre-bsj/.smoke" } },
+  { gate: BashToolGate, params: { command: "mv /data/sre-bsj/source /tmp/destination" } },
+  { gate: BashToolGate, params: { command: "cat <<EOF > /data/sre-bsj/.smoke\nx\nEOF" } },
+  { gate: EvalToolGate, params: { language: "js", code: "await write('/data/sre-bsj/.smoke', 'x')" } },
+  { gate: EvalToolGate, params: { language: "js", code: "Bun.spawn(['touch', '/data/sre-bsj/.smoke'])" } },
+  { gate: EvalToolGate, params: { language: "py", code: "!touch /data/sre-bsj/.smoke" } },
+  { gate: EvalToolGate, params: { language: "py", code: "!cd $D\n!touch /data/sre-bsj/.smoke" } },
+] as const;
 
-  const evalHard = makeHarness({ mode: "auto", strictPaths: ["/data/sre-bsj"] });
-  assert.equal(code(await run(EvalToolGate, evalHard, { language: "js", code: "await write('/data/sre-bsj/.smoke', 'x')" })), "HARD_BLOCK");
-  assert.equal(evalHard.calls.analyze, 0);
+test("strictPaths requires one-time attended confirmation in auto block mode", async () => {
+  const cases = strictWriteCases;
+  for (const item of cases) {
+    const allowed = makeHarness(
+      { mode: "auto", autoOnBlock: "block", strictPaths: ["/data/sre-bsj"] },
+      { isAllowed: true },
+    );
+    allowed.selectResult = allowed.deps.t.allowOnce;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await run(item.gate, allowed, item.params);
+      assert.equal(result.content[0].text, "native-run", item.gate.name);
+    }
+    assert.equal(allowed.calls.dialogs, 2, item.gate.name);
+    assert.equal(allowed.calls.analyze, 0, item.gate.name);
+    assert.equal(allowed.calls.allowChecks, 0, item.gate.name);
+    assert.equal(allowed.calls.session + allowed.calls.permanent, 0, item.gate.name);
+
+    const denied = makeHarness({ mode: "auto", autoOnBlock: "block", strictPaths: ["/data/sre-bsj"] });
+    denied.selectResult = denied.deps.t.deny;
+    const result = await run(item.gate, denied, item.params);
+    assert.equal(code(result), "DENY", item.gate.name);
+    assert.equal(denied.calls.dialogs, 1, item.gate.name);
+    assert.equal(denied.calls.analyze, 0, item.gate.name);
+    assert.equal(denied.calls.delegate, 0, item.gate.name);
+  }
+});
+
+test("dynamic strictPathHint targets keep their existing L3 behavior", async () => {
+  const dynamicBash = makeHarness({ mode: "auto", strictPaths: ["/data/sre-bsj"] });
+  const bashReviewed = await run(BashToolGate, dynamicBash, { command: "cd /data/sre-bsj && touch \"$TARGET\"" });
+  assert.equal(bashReviewed.content[0].text, "native-run");
+  assert.equal(dynamicBash.calls.analyze, 1);
+  assert.equal(dynamicBash.calls.dialogs, 0);
+  assert.ok(dynamicBash.calls.logs.some((line) => line.includes("strictPaths (untrusted review hint)")));
 
   const dynamic = makeHarness({ mode: "auto", strictPaths: ["/data/sre-bsj"] });
   const reviewed = await run(EvalToolGate, dynamic, { language: "js", code: "await write(target, 'x')" });
   assert.equal(reviewed.content[0].text, "native-run");
   assert.equal(dynamic.calls.analyze, 1);
+  assert.equal(dynamic.calls.dialogs, 0);
+});
+
+test("strictPaths fail closed without an attended UI before model or memory", async () => {
+  const cases = strictWriteCases;
+  const environments = [
+    undefined,
+    { OMP_UNATTENDED: "1" },
+    { OMP_SESSION_ROLE: "worker" },
+    { ORCA_DISPATCH_ID: "dispatch" },
+    { ORCA_TASK_ID: "task" },
+  ];
+  for (const item of cases) {
+    for (const environment of environments) {
+      await withEnvironment(environment ?? {}, async () => {
+        const h = makeHarness(
+          { mode: "auto", autoOnBlock: "block", autoInHeadless: true, strictPaths: ["/data/sre-bsj"] },
+          { hasUI: environment === undefined ? false : true, isAllowed: true },
+        );
+        const result = await run(item.gate, h, item.params);
+        assert.equal(code(result), "NEEDS_APPROVAL", `${item.gate.name}: ${JSON.stringify(environment)}`);
+        assert.equal(h.calls.dialogs, 0, item.gate.name);
+        assert.equal(h.calls.analyze, 0, item.gate.name);
+        assert.equal(h.calls.allowChecks, 0, item.gate.name);
+        assert.equal(h.calls.delegate, 0, item.gate.name);
+      });
+    }
+  }
+});
+
+test("true L1 rules still hard-block operations that also touch strictPaths", async () => {
+  const cases = [
+    {
+      gate: BashToolGate,
+      params: { command: "touch /data/sre-bsj/.smoke; echo x > /etc/passwd" },
+    },
+    {
+      gate: EvalToolGate,
+      params: { language: "js", code: "await write('/data/sre-bsj/.smoke', 'x'); await write('/etc/passwd', 'x')" },
+    },
+    {
+      gate: BashToolGate,
+      params: { command: "touch /data/sre-bsj/.smoke; echo x > /dev/loop0" },
+    },
+    {
+      gate: EvalToolGate,
+      params: { language: "js", code: "await write('/data/sre-bsj/.smoke', 'x'); await write('/dev/loop0', 'x')" },
+    },
+  ] as const;
+  for (const item of cases) {
+    const h = makeHarness({ mode: "auto", strictPaths: ["/data/sre-bsj", "/etc", "/dev"] }, { isAllowed: true });
+    const result = await run(item.gate, h, item.params);
+    assert.equal(code(result), "HARD_BLOCK", item.gate.name);
+    assert.equal(h.calls.dialogs, 0, item.gate.name);
+    assert.equal(h.calls.analyze, 0, item.gate.name);
+    assert.equal(h.calls.allowChecks, 0, item.gate.name);
+    assert.equal(h.calls.delegate, 0, item.gate.name);
+  }
+});
+
+test("a root strictPath contains descendants for Bash and Eval", async () => {
+  const cases = [
+    { gate: BashToolGate, params: { command: "touch /tmp/root-strict-smoke" } },
+    { gate: EvalToolGate, params: { language: "js", code: "await write('/tmp/root-strict-smoke', 'x')" } },
+  ] as const;
+  for (const item of cases) {
+    const attended = makeHarness({ mode: "auto", strictPaths: ["/"] });
+    attended.selectResult = attended.deps.t.allowOnce;
+    const allowed = await run(item.gate, attended, item.params);
+    assert.equal(allowed.content[0].text, "native-run", item.gate.name);
+    assert.equal(attended.calls.dialogs, 1, item.gate.name);
+    assert.equal(attended.calls.analyze, 0, item.gate.name);
+
+    const headless = makeHarness(
+      { mode: "auto", autoInHeadless: true, strictPaths: ["/"] },
+      { hasUI: false, isAllowed: true },
+    );
+    const blocked = await run(item.gate, headless, item.params);
+    assert.equal(code(blocked), "NEEDS_APPROVAL", item.gate.name);
+    assert.equal(headless.calls.dialogs, 0, item.gate.name);
+    assert.equal(headless.calls.analyze, 0, item.gate.name);
+    assert.equal(headless.calls.allowChecks, 0, item.gate.name);
+  }
 });
 
 test("protected Eval writes are uncacheable and fail closed unattended", async () => {
   const auto = makeHarness({ mode: "auto" });
+  auto.selectResult = auto.deps.t.allowOnce;
   const result = await run(EvalToolGate, auto, { language: "js", code: "await write('.env', 'secret')" });
   assert.equal(result.content[0].text, "native-run");
   assert.equal(auto.calls.session + auto.calls.permanent, 0);
-  assert.equal(auto.calls.dialogs, 0);
+  assert.equal(auto.calls.dialogs, 1);
+  assert.equal(auto.calls.analyze, 0);
 
   const headless = makeHarness({ mode: "auto", autoInHeadless: true }, { hasUI: false });
   const blocked = await run(EvalToolGate, headless, { language: "js", code: "await write('.env', 'secret')" });
@@ -433,8 +583,9 @@ test("unattended gates run before remembered decisions", async () => {
 test("unknown cwd still checks absolute strict targets and only hints for relative writes", async () => {
   const absolute = makeHarness({ mode: "auto", autoInHeadless: true, strictPaths: ["/data/sre-bsj"] }, { hasUI: false });
   const blocked = await run(BashToolGate, absolute, { command: "cd \"$UNKNOWN\" && touch /data/sre-bsj/.smoke" });
-  assert.equal(code(blocked), "HARD_BLOCK");
+  assert.equal(code(blocked), "NEEDS_APPROVAL");
   assert.equal(absolute.calls.analyze, 0);
+  assert.equal(absolute.calls.dialogs, 0);
 
   const relative = makeHarness({ mode: "auto", autoInHeadless: true, strictPaths: ["/data/sre-bsj"] }, { hasUI: false });
   const reviewed = await run(BashToolGate, relative, { command: "cd \"$UNKNOWN\" && touch .smoke" });
@@ -444,11 +595,13 @@ test("unknown cwd still checks absolute strict targets and only hints for relati
 
 test("Eval checks confirmed writes even when the same cell has a dynamic write", async () => {
   const h = makeHarness({ mode: "auto", strictPaths: ["/data/sre-bsj"] });
+  h.selectResult = h.deps.t.allowOnce;
   const result = await run(EvalToolGate, h, {
     language: "js",
     code: "await write(target, 'x'); await write('/data/sre-bsj/.smoke', 'x')",
   });
-  assert.equal(code(result), "HARD_BLOCK");
+  assert.equal(result.content[0].text, "native-run");
+  assert.equal(h.calls.dialogs, 1);
   assert.equal(h.calls.analyze, 0);
 });
 
@@ -462,8 +615,10 @@ test("Eval semantic candidates resolve symlinks before parent traversal", async 
     fs.symlinkSync(nested, alias, "dir");
     const target = `${alias}/../.smoke`;
     const h = makeHarness({ mode: "auto", strictPaths: [strict] });
+    h.selectResult = h.deps.t.allowOnce;
     const result = await run(EvalToolGate, h, { language: "js", code: `await write(${JSON.stringify(target)}, 'x')` });
-    assert.equal(code(result), "HARD_BLOCK");
+    assert.equal(result.content[0].text, "native-run");
+    assert.equal(h.calls.dialogs, 1);
     assert.equal(h.calls.analyze, 0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -480,11 +635,13 @@ test("Eval chdir resolves symlinks before parent traversal", async () => {
     fs.symlinkSync(nested, alias, "dir");
     const destination = `${alias}/..`;
     const h = makeHarness({ mode: "auto", strictPaths: [strict] });
+    h.selectResult = h.deps.t.allowOnce;
     const result = await run(EvalToolGate, h, {
       language: "js",
       code: `process.chdir(${JSON.stringify(destination)}); await write('.smoke', 'x')`,
     });
-    assert.equal(code(result), "HARD_BLOCK");
+    assert.equal(result.content[0].text, "native-run");
+    assert.equal(h.calls.dialogs, 1);
     assert.equal(h.calls.analyze, 0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

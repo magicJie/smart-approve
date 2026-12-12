@@ -59,6 +59,14 @@ test("protected operations fail closed unattended regardless of headless model s
     decision: null, requiresConfirmation: true,
   });
   assert.equal(action.kind, "needs_approval");
+
+  for (const modelRan of [false, true]) {
+    const attended = resolveGateAction({
+      config: config(), canAsk: true, modelRan,
+      decision: modelRan ? allow : null, requiresConfirmation: true,
+    });
+    assert.deepEqual(attended, { kind: "prompt", reason: "protected", severe: false, cacheable: false });
+  }
 });
 
 test("rewrite budget slides over the last three rewrite timestamps", () => {

@@ -44,7 +44,7 @@ interface CompiledPattern {
   negate: boolean;
 }
 
-function isWithinDirectory(candidate: string, directory: string): boolean {
+export function isWithinDirectory(candidate: string, directory: string): boolean {
   return candidate === directory ||
     candidate.startsWith(directory === path.sep ? path.sep : `${directory}${path.sep}`);
 }
@@ -433,6 +433,23 @@ export function expandHomeLiteral(value: string, home: string): string | undefin
     .replace(/\$HOME(?![A-Za-z0-9_])/g, placeholder);
   if (/[$`{}\[\]*?]/.test(expanded)) return undefined;
   return expanded.split(placeholder).join(home) || undefined;
+}
+
+/** Resolve configured strict directory roots once for every tool surface.
+ *  Relative entries use the session cwd; only ~ and ~/ use the session home.
+ *  Every other character is literal path text, never shell expansion. */
+export function resolveStrictPathRoots(
+  roots: readonly string[],
+  sessionCwd: string,
+  home = process.env.HOME || os.homedir(),
+): string[] {
+  return roots.flatMap((root) => {
+    if (!root) return [];
+    const expanded = root === "~" ? home
+      : root.startsWith("~/") ? home + root.slice(1)
+      : root;
+    return semanticPathCandidates(expanded, sessionCwd, { expandHome: false });
+  });
 }
 
 /** Approval-control writes are hard-blocked independently of user globs. */

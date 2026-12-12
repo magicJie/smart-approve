@@ -187,6 +187,8 @@ function validInvocation(stage: string, depth: number): boolean {
   while (index < tokens.length && isAssignment(tokens[index])) return false;
   if (index >= tokens.length) return false;
   const program = evaluateShellWord(tokens[index]);
+  const rawArgs = tokens.slice(index + 1);
+  const args = rawArgs.map(evaluateShellWord);
   const normalizedProgram = path.posix.normalize(program);
   let ruleProgram = normalizedProgram;
   if (program.includes("/")) {
@@ -197,8 +199,6 @@ function validInvocation(stage: string, depth: number): boolean {
     ruleProgram = realProgram;
   }
   const name = path.posix.basename(ruleProgram).toLowerCase();
-  const rawArgs = tokens.slice(index + 1);
-  const args = rawArgs.map(evaluateShellWord);
   if (WRAPPERS[name]) return false;
   if (RUNNERS[name]) return args.length === 1 && ["--version", "--help", "-h"].includes(args[0]);
   if (name === "ssh") return validSsh(rawArgs, depth);
@@ -238,5 +238,6 @@ function validInvocation(stage: string, depth: number): boolean {
 export function isFastAllow(command: string, depth = 0): boolean {
   if (depth > 1) return false;
   const stages = splitStages(command);
-  return stages !== null && stages.length > 0 && stages.every((stage) => validInvocation(stage, depth));
+  if (stages === null || stages.length === 0) return false;
+  return stages.every((stage) => validInvocation(stage, depth));
 }

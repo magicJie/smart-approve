@@ -26,9 +26,10 @@ Native background, PTY, service, kernel, cancellation, and result behavior remai
    - `reverse-shell-pivot`
    - `self-privilege-tamper`
    - `shutdown-reboot`
-   - `strict-path-write` for a statically confirmed target in `strictPaths`
 
-   Ordinary workspace deletion such as `rm -rf ./dist`, `nc -z`, `lsblk`, `blkid`, `fdisk -l`, and read-only credential-file references are not L1. Dynamic/undeterminable targets never become strict-path hard blocks; they reach L3 with a `strictPathHint` when relevant.
+   `strict-path-write` is not L1. A statically confirmed write to `strictPaths` requires a one-time human confirmation whenever the session is attended and has a UI, including `auto + autoOnBlock="block"`; model review and remembered approvals are bypassed. Unattended or no-UI sessions fail closed with `NEEDS_APPROVAL`. Any simultaneous true L1 match still returns `HARD_BLOCK` without a prompt.
+
+   Ordinary workspace deletion such as `rm -rf ./dist`, `nc -z`, `lsblk`, `blkid`, `fdisk -l`, and read-only credential-file references are not L1. Dynamic/undeterminable strict targets keep their existing L3 behavior with a `strictPathHint` when relevant.
 
 2. **L2 `ALLOW`**: a bounded command/subcommand/denied-flag table for statically read-only operations. Pipelines are allowed only when every stage passes. Write redirections other than exact `/dev/null` and pure fd duplication/closure, substitutions, background commands, unsafe wrappers, dynamic `cd`, expanding/unclosed heredocs, and unknown stages fall through to L3. `sed`, `awk`, and `yq` intentionally fall through.
 
@@ -44,7 +45,7 @@ Native background, PTY, service, kernel, cancellation, and result behavior remai
 
    Native and RPC JSON results share strict validation. Missing/legacy fields fail closed. Native failures can make one RPC JSON attempt within the remaining total budget; repeated failures produce no verdict. The original command, including shell comments, is isolated as untrusted `COMMAND_DATA`. Only user text can authorize work; assistant text is bounded non-authoritative background.
 
-   `deny_severe` always overrides task intent. `allow` includes appropriately scoped writes required by the task, including workspace cleanup, tests/builds, and explicitly requested downloads, deployments, or Git writes. Catastrophic operations never receive `rewrite`.
+   `deny_severe` always overrides task intent. `allow` includes appropriately scoped writes required by the task, including workspace cleanup, tests/builds, and explicitly requested downloads, deployments, or Git writes. Cleaning up a temporary private process or private Unix socket created by the current task (including `adb -L localfilesystem:/tmp/... kill-server` with an explicit private socket) is normal task cleanup, not `deny_offtask`; stopping shared daemons, default shared-port services, or unrelated workers is outside this exemption, and `deny_severe` is unchanged. Catastrophic operations never receive `rewrite`.
 
 ## Gate modes
 
@@ -56,7 +57,7 @@ Native background, PTY, service, kernel, cancellation, and result behavior remai
 | `deny_offtask` / `deny_severe` | `DENY` | One-time uncached prompt; severe highlighted | — | — |
 | no valid verdict | `NEEDS_APPROVAL` | One-time uncached prompt | — | — |
 
-L1 always returns `HARD_BLOCK`; L2 always executes without interruption. `auto + block` and unattended paths never open a dialog. Unattended sessions with `autoInHeadless=false` fail closed before model review. Protected-path writes are always uncacheable and fail closed unattended.
+L1 always returns `HARD_BLOCK`; L2 always executes without interruption. Except for mandatory path confirmations, `auto + block` and unattended paths never open a dialog. Unattended sessions with `autoInHeadless=false` fail closed before model review. Protected-path and strict-path writes are always uncacheable, require an attended one-time human confirmation instead of model review, and fail closed unattended.
 
 A session tracks rewrite chains by normalized command. A command gets one rewrite before `rewrite_limit`; a ten-minute session window permits three rewrites total. Model `allow` resets that command's chain, and `session_shutdown` clears session state.
 
@@ -81,6 +82,8 @@ Allow-list, model, rewrite, and user decisions do not show success/denial toasts
 
 Defaults: `mode="interactive"`, `autoOnBlock="block"`, `interactiveOnBlock="prompt"`, and `analysisTimeoutMs=10000`. Set `SMART_APPROVE_MODE=auto|interactive` to override the file mode for a process. A timeout of `0` disables the plugin deadline; provider limits still apply. RPC queue wait counts toward the same total timeout, with a 1.5-second abort grace.
 
+`strictPaths` entries are literal directory roots: relative entries resolve from the session cwd, and only leading `~` and `~/…` expand to the session home. Characters such as `[`, `]`, `*`, `?`, and `$` have no shell-expansion meaning in these entries. Bash, direct file tools, Eval, and tracked proc stdin all use this same lexical-plus-symlink resolution. A statically confirmed strict-path write requires one-time human confirmation rather than an L1 hard block; any independent true L1 rule still takes precedence.
+
 Legacy `autoBlockRisk`, `autoAllowBehaviors`, and `autoFallback` keys are parsed and preserved on write but ignored. Loading them logs one deprecation message at most.
 
 Runtime switching is session-local by default:
@@ -94,7 +97,7 @@ Runtime switching is session-local by default:
 
 ## Protected and approval-control paths
 
-Default protected globs include common credential files, `.git/config`, and `.git/hooks/**`. `protectedPaths` also covers direct file tools and Eval writes; these operations never use remembered approvals and block unattended.
+Default protected globs include common credential files, `.git/config`, and `.git/hooks/**`. `protectedPaths` and `strictPaths` cover direct file tools, Bash, Eval, and tracked `proc://` stdin; confirmed writes never use remembered approvals or model auto-allow and block unattended. Dynamic strict-path hints retain L3 review.
 
 Approval-control writes are always L1: `smart-approve*.json`, plugin directories under `~/.omp/plugins` and `~/.pi/plugins`, profile-level Smart Approve configs, `~/.orca/**`, `tg-approval-*.py`, and approval ledgers. Source trees such as `/data/repos/**` are not blocked by this rule.
 
@@ -119,4 +122,4 @@ Read-only sanitized replay (emits aggregate counts only, never source commands):
 bun run scripts/offline-replay.ts
 ```
 
-The replay scans complete, provably untruncated subjects in `~/.omp/logs/smart-approve.log` and `smart-approve.1.log`, checks all 11 L1 rules and strict-path self-lock elimination, and runs explicitly authorized L3 fixtures without network or model calls.
+The replay scans complete, provably untruncated subjects in `~/.omp/logs/smart-approve.log` and `smart-approve.1.log`, checks all 10 L1 rules and strict-path confirmation/self-lock elimination, and runs explicitly authorized L3 fixtures without network or model calls.

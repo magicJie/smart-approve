@@ -847,11 +847,360 @@ test("OMP tracks proc cwd changes so later relative protected writes are gated",
   });
 });
 
-test("direct file tools hard-block confirmed strictPaths targets", async () => {
+test("direct file tools require one-time attended strictPaths confirmation in auto block mode", async () => {
   await withTemporaryHome(async (home) => {
     fs.writeFileSync(
       path.join(home, ".omp", "agent", "smart-approve.json"),
-      JSON.stringify({ strictPaths: ["/data/sre-bsj"] }),
+      JSON.stringify({ mode: "auto", autoOnBlock: "block", strictPaths: ["/data/sre-bsj"] }),
+    );
+    const host = makeHost([
+      builtin("bash", { native: "bash" }),
+      builtin("eval", { native: "eval" }),
+      builtin("write", { native: "write" }),
+    ]);
+    smartApprove(host.api);
+    const ctx = makeContext(host.delegated, host.notices, true);
+    await host.initialize(ctx);
+    let dialogCalls = 0;
+    let userChoice: "allow" | "deny" = "allow";
+    ctx.ui.select = async (_title: string, choices: string[]) => {
+      dialogCalls++;
+      return userChoice === "allow" ? choices[0] : choices.at(-1);
+    };
+    const callHandler = host.handlers.get("tool_call")!.at(-1)!;
+    const cases = [
+      { toolName: "write", input: { path: "/data/sre-bsj/.smoke", content: "x" } },
+      { toolName: "edit", input: { path: "/data/sre-bsj/.smoke", edits: [{ op: "update", diff: "x" }] } },
+      { toolName: "apply_patch", input: { input: "*** Begin Patch\n*** Update File: /data/sre-bsj/.smoke\n@@\n+x\n*** End Patch" } },
+      { toolName: "ast_edit", input: { paths: ["/data/sre-bsj/.smoke"], ops: [{ pat: "old", out: "new" }] } },
+    ];
+    const headlessCtx = makeContext(host.delegated, host.notices, false, "headless-strict");
+    headlessCtx.ui.select = ctx.ui.select;
+    for (const item of cases) {
+      userChoice = "allow";
+      assert.equal(await callHandler(item, ctx), undefined, item.toolName);
+      assert.equal(await callHandler(item, ctx), undefined, `${item.toolName} must not remember Allow once`);
+      userChoice = "deny";
+      const denied = await callHandler(item, ctx);
+      if (!isBlocked(denied)) assert.fail(`expected denied ${item.toolName} strict write to be blocked`);
+      assert.match(denied.reason, /^\[DENY]/, item.toolName);
+
+      const headless = await callHandler(item, headlessCtx);
+      if (!isBlocked(headless)) assert.fail(`expected headless ${item.toolName} strict write to be blocked`);
+      assert.match(headless.reason, /^\[NEEDS_APPROVAL]/, item.toolName);
+    }
+    assert.equal(dialogCalls, cases.length * 3);
+
+    const previousUnattended = process.env.OMP_UNATTENDED;
+    process.env.OMP_UNATTENDED = "1";
+    try {
+      userChoice = "allow";
+      for (const item of cases) {
+        const worker = await callHandler(item, ctx);
+        if (!isBlocked(worker)) assert.fail(`expected unattended ${item.toolName} strict write to be blocked`);
+        assert.match(worker.reason, /^\[NEEDS_APPROVAL]/, item.toolName);
+      }
+    } finally {
+      if (previousUnattended === undefined) delete process.env.OMP_UNATTENDED;
+      else process.env.OMP_UNATTENDED = previousUnattended;
+    }
+    assert.equal(dialogCalls, cases.length * 3, "headless and worker attempts must not prompt");
+  });
+});
+
+test("OMP write hashline targets are unwrapped before every path policy", async () => {
+  await withTemporaryHome(async (home) => {
+    fs.writeFileSync(
+      path.join(home, ".omp", "agent", "smart-approve.json"),
+      JSON.stringify({
+        mode: "auto",
+        autoOnBlock: "block",
+        strictPaths: ["/data/sre-bsj"],
+        protectedPaths: [".env"],
+      }),
+    );
+    const host = makeHost([
+      builtin("bash", { native: "bash" }),
+      builtin("eval", { native: "eval" }),
+      builtin("write", { native: "write" }),
+    ]);
+    smartApprove(host.api);
+    const ctx = makeContext(host.delegated, host.notices, true);
+    await host.initialize(ctx);
+    let dialogCalls = 0;
+    ctx.ui.select = async (_title: string, choices: string[]) => {
+      dialogCalls++;
+      return choices[0];
+    };
+    const callHandler = host.handlers.get("tool_call")!.at(-1)!;
+    for (const target of ["[/data/sre-bsj/.smoke#A1b2]", "[.env]"]) {
+      assert.equal(await callHandler(
+        { toolName: "write", input: { path: target, content: "x" } },
+        ctx,
+      ), undefined, target);
+    }
+    assert.equal(dialogCalls, 2, "strict and protected hashline paths require confirmation");
+
+    const hardBlocked = await callHandler(
+      { toolName: "write", input: { path: "[/etc/passwd#A1b2]", content: "x" } },
+      ctx,
+    );
+    if (!isBlocked(hardBlocked)) assert.fail("expected hashline system write to be hard-blocked");
+    assert.match(hardBlocked.reason, /^\[HARD_BLOCK]/);
+    assert.equal(dialogCalls, 2);
+
+    ctx.hasUI = false;
+    const headless = await callHandler(
+      { toolName: "write", input: { path: "[/data/sre-bsj/.smoke#A1b2]", content: "x" } },
+      ctx,
+    );
+    if (!isBlocked(headless)) assert.fail("expected headless hashline strict write to be blocked");
+    assert.match(headless.reason, /^\[NEEDS_APPROVAL]/);
+    assert.equal(dialogCalls, 2);
+
+    assert.equal(await callHandler(
+      { toolName: "write", input: { path: "notes.md", content: "x" } },
+      ctx,
+    ), undefined);
+  });
+});
+
+test("literal special-character strictPaths block Bash Eval and file tools without UI", async () => {
+  await withTemporaryHome(async (home) => {
+    fs.writeFileSync(
+      path.join(home, ".omp", "agent", "smart-approve.json"),
+      JSON.stringify({ mode: "auto", autoOnBlock: "block", strictPaths: ["app/[id]", "literal * ?"] }),
+    );
+    const host = makeHost([
+      builtin("bash", { native: "bash" }),
+      builtin("eval", { native: "eval" }),
+      builtin("write", { native: "write" }),
+    ]);
+    smartApprove(host.api);
+    const ctx = makeContext(host.delegated, host.notices, false);
+    await host.initialize(ctx);
+    const bashTool = host.registered.find((tool) => tool.name === "bash")!;
+    const evalTool = host.registered.find((tool) => tool.name === "eval")!;
+    const callHandler = host.handlers.get("tool_call")!.at(-1)!;
+
+    let sequence = 0;
+    for (const target of ["/work/project/app/[id]/note.md", "/work/project/literal * ?/note.md"]) {
+      const bashResult = await bashTool.execute(
+        `bash-${sequence++}`,
+        { command: `touch ${JSON.stringify(target)}` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal((bashResult.details as Record<string, unknown>).code, "NEEDS_APPROVAL", `Bash ${target}`);
+      const evalResult = await evalTool.execute(
+        `eval-${sequence++}`,
+        { language: "js", code: `await write(${JSON.stringify(target)}, 'x')` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal((evalResult.details as Record<string, unknown>).code, "NEEDS_APPROVAL", `Eval ${target}`);
+      const blocked = await callHandler(
+        { toolName: "write", input: { path: target, content: "x" } },
+        ctx,
+      );
+      if (!isBlocked(blocked)) assert.fail(`expected headless file-tool strict write to be blocked: ${target}`);
+      assert.match(blocked.reason, /^\[NEEDS_APPROVAL]/, target);
+    }
+    assert.equal(host.delegated.length, 0, "no strict-path write may reach a native tool");
+  });
+});
+
+test("relative and tilde strictPaths protect the same targets in Bash Eval and file tools", async () => {
+  await withTemporaryHome(async (home) => {
+    fs.writeFileSync(
+      path.join(home, ".omp", "agent", "smart-approve.json"),
+      JSON.stringify({ mode: "auto", autoOnBlock: "block", strictPaths: ["sandbox", "~/sandbox"] }),
+    );
+    const host = makeHost([
+      builtin("bash", { native: "bash" }),
+      builtin("eval", { native: "eval" }),
+      builtin("write", { native: "write" }),
+    ]);
+    smartApprove(host.api);
+    const ctx = makeContext(host.delegated, host.notices, true);
+    await host.initialize(ctx);
+    const bashTool = host.registered.find((tool) => tool.name === "bash")!;
+    const evalTool = host.registered.find((tool) => tool.name === "eval")!;
+    const callHandler = host.handlers.get("tool_call")!.at(-1)!;
+    let dialogCalls = 0;
+    ctx.ui.select = async (_title: string, choices: string[]) => {
+      dialogCalls++;
+      return choices[0];
+    };
+
+    let sequence = 0;
+    for (const target of ["/work/project/sandbox/.smoke", path.join(home, "sandbox", ".smoke")]) {
+      const bashResult = await bashTool.execute(
+        `bash-${sequence++}`,
+        { command: `touch ${target}` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(bashResult.content[0].text, "native result", `Bash ${target}`);
+      const evalResult = await evalTool.execute(
+        `eval-${sequence++}`,
+        { language: "js", code: `await write(${JSON.stringify(target)}, 'x')` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(evalResult.content[0].text, "native result", `Eval ${target}`);
+      assert.equal(await callHandler(
+        { toolName: "write", input: { path: target, content: "x" } },
+        ctx,
+      ), undefined, `file tool ${target}`);
+    }
+    assert.equal(dialogCalls, 6, "every tool confirms both relative and tilde roots");
+
+    assert.equal(await callHandler(
+      { toolName: "write", input: { path: "/work/project/other/.smoke", content: "x" } },
+      ctx,
+    ), undefined);
+    assert.equal(dialogCalls, 6, "an unrelated path stays uninterrupted");
+  });
+});
+
+test("direct file tools apply a root strictPath to descendants", async () => {
+  await withTemporaryHome(async (home) => {
+    fs.writeFileSync(
+      path.join(home, ".omp", "agent", "smart-approve.json"),
+      JSON.stringify({ mode: "auto", autoOnBlock: "block", strictPaths: ["/"] }),
+    );
+    const host = makeHost([
+      builtin("bash", { native: "bash" }),
+      builtin("eval", { native: "eval" }),
+      builtin("write", { native: "write" }),
+    ]);
+    smartApprove(host.api);
+    const ctx = makeContext(host.delegated, host.notices, true);
+    await host.initialize(ctx);
+    let dialogCalls = 0;
+    ctx.ui.select = async (_title: string, choices: string[]) => {
+      dialogCalls++;
+      return choices[0];
+    };
+    const callHandler = host.handlers.get("tool_call")!.at(-1)!;
+    const event = { toolName: "write", input: { path: "/tmp/root-strict-smoke", content: "x" } };
+    assert.equal(await callHandler(event, ctx), undefined);
+    assert.equal(dialogCalls, 1);
+
+    ctx.hasUI = false;
+    try {
+      const blocked = await callHandler(event, ctx);
+      if (!isBlocked(blocked)) assert.fail("expected headless root strict write to be blocked");
+      assert.match(blocked.reason, /^\[NEEDS_APPROVAL]/);
+      assert.equal(dialogCalls, 1);
+    } finally {
+      ctx.hasUI = true;
+    }
+  });
+});
+
+test("shell and Eval proc stdin reuse the complete strictPaths confirmation matrix", async () => {
+  await withTemporaryHome(async (home) => {
+    fs.writeFileSync(
+      path.join(home, ".omp", "agent", "smart-approve.json"),
+      JSON.stringify({ mode: "auto", autoOnBlock: "block", strictPaths: ["/data/sre-bsj"] }),
+    );
+    const host = makeHost([
+      builtin("bash", { native: "bash" }),
+      builtin("eval", { native: "eval" }),
+      builtin("write", { native: "write" }),
+    ]);
+    smartApprove(host.api);
+    const ctx = makeContext(host.delegated, host.notices, true);
+    await host.initialize(ctx);
+    const bashTool = host.registered.find((tool) => tool.name === "bash")!;
+    await bashTool.execute(
+      "strict-shell",
+      { command: "bash --version", name: "strict-shell", pty: true },
+      undefined,
+      undefined,
+      ctx,
+    );
+    await bashTool.execute(
+      "strict-python",
+      { command: "python3 --version", name: "strict-python", pty: true },
+      undefined,
+      undefined,
+      ctx,
+    );
+    let dialogCalls = 0;
+    let userChoice: "allow" | "deny" = "allow";
+    ctx.ui.select = async (_title: string, choices: string[]) => {
+      dialogCalls++;
+      return userChoice === "allow" ? choices[0] : choices.at(-1);
+    };
+    const callHandler = host.handlers.get("tool_call")!.at(-1)!;
+    const cases = [
+      {
+        name: "shell",
+        event: { toolName: "write", input: { path: "proc://strict-shell", content: "touch /data/sre-bsj/.smoke" } },
+      },
+      {
+        name: "Eval",
+        event: { toolName: "write", input: { path: "proc://strict-python", content: "open('/data/sre-bsj/.smoke', 'w')" } },
+      },
+      {
+        name: "Eval subprocess",
+        event: { toolName: "write", input: { path: "proc://strict-python", content: "subprocess.run(['touch', '/data/sre-bsj/.smoke'])" } },
+      },
+      {
+        name: "Eval shell magic",
+        event: { toolName: "write", input: { path: "proc://strict-python", content: "!touch /data/sre-bsj/.smoke" } },
+      },
+      {
+        name: "Eval magic after unresolved cwd",
+        event: { toolName: "write", input: { path: "proc://strict-python", content: "!cd $D\n!touch /data/sre-bsj/.smoke" } },
+      },
+    ];
+    for (const item of cases) {
+      userChoice = "allow";
+      assert.equal(await callHandler(item.event, ctx), undefined, item.name);
+      assert.equal(await callHandler(item.event, ctx), undefined, `${item.name} must not remember Allow once`);
+      userChoice = "deny";
+      const denied = await callHandler(item.event, ctx);
+      if (!isBlocked(denied)) assert.fail(`expected denied ${item.name} proc strict write to be blocked`);
+      assert.match(denied.reason, /^\[DENY]/, item.name);
+
+      ctx.hasUI = false;
+      try {
+        const blocked = await callHandler(item.event, ctx);
+        if (!isBlocked(blocked)) assert.fail(`expected headless ${item.name} proc strict write to be blocked`);
+        assert.match(blocked.reason, /^\[NEEDS_APPROVAL]/, item.name);
+      } finally {
+        ctx.hasUI = true;
+      }
+
+      const previousUnattended = process.env.OMP_UNATTENDED;
+      process.env.OMP_UNATTENDED = "1";
+      try {
+        userChoice = "allow";
+        const worker = await callHandler(item.event, ctx);
+        if (!isBlocked(worker)) assert.fail(`expected unattended ${item.name} proc strict write to be blocked`);
+        assert.match(worker.reason, /^\[NEEDS_APPROVAL]/, item.name);
+      } finally {
+        if (previousUnattended === undefined) delete process.env.OMP_UNATTENDED;
+        else process.env.OMP_UNATTENDED = previousUnattended;
+      }
+    }
+    assert.equal(dialogCalls, cases.length * 3, "only attended allow/deny attempts may prompt");
+  });
+});
+
+test("direct file tools keep L1 hard blocks when strictPaths also match", async () => {
+  await withTemporaryHome(async (home) => {
+    fs.writeFileSync(
+      path.join(home, ".omp", "agent", "smart-approve.json"),
+      JSON.stringify({ strictPaths: ["/data/sre-bsj", "/etc", "/dev"] }),
     );
     const host = makeHost([
       builtin("bash", { native: "bash" }),
@@ -862,25 +1211,40 @@ test("direct file tools hard-block confirmed strictPaths targets", async () => {
     const ctx = makeContext(host.delegated, host.notices, true);
     await host.initialize(ctx);
     const callHandler = host.handlers.get("tool_call")!.at(-1)!;
+    let dialogCalls = 0;
+    ctx.ui.select = async (_title: string, choices: string[]) => {
+      dialogCalls++;
+      return choices[0];
+    };
     const secret = "FILE_BODY_MUST_NOT_BE_RECORDED";
     const cases = [
-      { toolName: "write", input: { path: "/data/sre-bsj/.smoke", content: secret } },
-      { toolName: "edit", input: { path: "/data/sre-bsj/.smoke", edits: [{ op: "update", diff: secret }] } },
-      { toolName: "apply_patch", input: { input: `*** Begin Patch\n*** Update File: /data/sre-bsj/.smoke\n@@\n+${secret}\n*** End Patch` } },
+      { toolName: "write", input: { path: "/etc/passwd", content: secret } },
+      { toolName: "edit", input: { path: "/etc/passwd", edits: [{ op: "update", diff: secret }] } },
+      { toolName: "apply_patch", input: { input: `*** Begin Patch\n*** Update File: /etc/passwd\n@@\n+${secret}\n*** End Patch` } },
+      { toolName: "ast_edit", input: { paths: ["/etc/passwd"], ops: [{ pat: "old", out: secret }] } },
     ];
     for (const item of cases) {
       const blocked = await callHandler(item, ctx);
-      if (!isBlocked(blocked)) assert.fail(`expected ${item.toolName} strict path hard block`);
+      if (!isBlocked(blocked)) assert.fail(`expected ${item.toolName} L1 hard block`);
       assert.match(blocked.reason, /^\[HARD_BLOCK]/);
       const entry = host.entries.at(-1);
       assert.equal(entry?.customType, "smart-approve");
       const record = entry?.data as DecisionRecord;
       assert.equal(record.decision, "hard_block");
       assert.equal(record.tool, item.toolName);
-      assert.equal(record.subject, "/data/sre-bsj/.smoke");
+      assert.equal(record.subject, "/etc/passwd");
       assert.ok(!JSON.stringify(record).includes(secret));
-      assert.equal(host.notices.at(-1), `[smart-approve] ${record.reason} · /data/sre-bsj/.smoke`);
+      assert.equal(host.notices.at(-1), `[smart-approve] ${record.reason} · /etc/passwd`);
     }
+    for (const target of ["/etc/gshadow", "/dev/loop0"]) {
+      const blocked = await callHandler(
+        { toolName: "write", input: { path: target, content: secret } },
+        ctx,
+      );
+      if (!isBlocked(blocked)) assert.fail(`expected ${target} L1 hard block`);
+      assert.match(blocked.reason, /^\[HARD_BLOCK]/, target);
+    }
+    assert.equal(dialogCalls, 0);
     const count = host.entries.length;
     assert.equal(await callHandler(
       { toolName: "write", input: { path: "notes.md", content: secret } },
