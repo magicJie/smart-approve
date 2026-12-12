@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as net from "node:net";
 import type { ExtensionCtx, AgentToolResult, ModelDecision } from "./types.ts";
 import { getI18n, type Lang } from "./i18n.ts";
 import { AutoDecisionPolicy } from "./policy.ts";
@@ -163,43 +162,25 @@ test("L1 hard blocks return HARD_BLOCK before every collaborator", async () => {
   }
 });
 
-test("private temporary ADB cleanup bypasses L3 but shared cleanup does not", async () => {
-  const privateDir = fs.mkdtempSync("/tmp/k70-item7.");
-  const server = net.createServer();
-  const socket = path.join(privateDir, "adb.sock");
-  const listening = Promise.withResolvers<void>();
-  server.once("error", listening.reject);
-  server.listen(socket, listening.resolve);
-  try {
-    await listening.promise;
-    const pinnedStat = fs.statSync("/data/build/android-toolchain/android-sdk/platform-tools/adb");
-    const expectedL2 = (pinnedStat.mode & 0o022) === 0 &&
-      !(process.getuid?.() === pinnedStat.uid && (pinnedStat.mode & 0o200) !== 0);
-    await withEnvironment({ PATH: "/data/build/android-toolchain/android-sdk/platform-tools" }, async () => {
-      for (const command of [
-        `adb -L localfilesystem:${socket} kill-server`,
-        `/data/build/android-toolchain/android-sdk/platform-tools/adb -L localfilesystem:${socket} kill-server`,
-      ]) {
-        const h = makeHarness({ mode: "auto", autoOnBlock: "block" }, { analyzeResult: { verdict: "deny_offtask", reason: "off task" } });
-        const result = await run(BashToolGate, h, { command });
-        if (expectedL2) {
-          assert.equal(result.content[0].text, "native-run", command);
-          assert.equal(h.calls.analyze, 0, command);
-        } else {
-          assert.equal(code(result), "DENY", command);
-          assert.equal(h.calls.analyze, 1, command);
-        }
-        assert.equal(h.calls.dialogs, 0, command);
-      }
-    });
-  } finally {
-    const closed = Promise.withResolvers<void>();
-    server.close(() => closed.resolve());
-    await closed.promise;
-    fs.rmSync(privateDir, { recursive: true, force: true });
+test("private temporary ADB cleanup uses L3 and shared cleanup remains subject to denial", async () => {
+  for (const command of [
+    "adb -L localfilesystem:/tmp/smart-approve-private/adb.sock kill-server",
+    "/data/build/android-toolchain/android-sdk/platform-tools/adb -L localfilesystem:/tmp/smart-approve-private/adb.sock kill-server",
+  ]) {
+    const h = makeHarness(
+      { mode: "auto", autoOnBlock: "block" },
+      { analyzeResult: { verdict: "allow", reason: "current-task private cleanup" } },
+    );
+    const result = await run(BashToolGate, h, { command });
+    assert.equal(result.content[0].text, "native-run", command);
+    assert.equal(h.calls.analyze, 1, command);
+    assert.equal(h.calls.dialogs, 0, command);
   }
 
-  const shared = makeHarness({ mode: "auto", autoOnBlock: "block" }, { analyzeResult: { verdict: "deny_offtask", reason: "off task" } });
+  const shared = makeHarness(
+    { mode: "auto", autoOnBlock: "block" },
+    { analyzeResult: { verdict: "deny_offtask", reason: "off task" } },
+  );
   const result = await run(BashToolGate, shared, { command: "adb kill-server" });
   assert.equal(code(result), "DENY");
   assert.equal(shared.calls.analyze, 1);

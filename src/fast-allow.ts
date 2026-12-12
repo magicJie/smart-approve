@@ -1,5 +1,5 @@
 /** Bounded read-only command/subcommand/denied-flag table for Layer 2. */
-import { evaluateShellWord, isAssignment, isWithinDirectory, roughTokenize } from "./paths";
+import { evaluateShellWord, isAssignment, roughTokenize } from "./paths";
 import * as path from "node:path";
 import * as fs from "node:fs";
 
@@ -36,9 +36,6 @@ const SSH_OPTIONS: Record<string, true> = Object.fromEntries(
   ["batchmode", "connecttimeout", "stricthostkeychecking", "updatehostkeys"].map((name) => [name, true]),
 );
 const TRUSTED_EXECUTABLE_DIRECTORIES = new Set(["/bin", "/usr/bin", "/usr/local/bin", "/sbin", "/usr/sbin"]);
-const TRUSTED_ADB_EXECUTABLES: Record<string, true> = {
-  "/data/build/android-toolchain/android-sdk/platform-tools/adb": true,
-};
 
 function hasDeniedFlag(args: string[], flags: string[]): boolean {
   return args.some((arg) => flags.some((flag) => {
@@ -184,91 +181,14 @@ function validSet(args: string[]): boolean {
   return true;
 }
 
-function isAdbStage(stage: string): boolean {
-  const tokens = roughTokenize(stage);
-  if (tokens.length === 0 || isAssignment(tokens[0])) return false;
-  return path.posix.basename(evaluateShellWord(tokens[0])).toLowerCase() === "adb";
-}
-
-function resolvePathExecutable(name: string): string | undefined {
-  const pathValue = process.env.PATH;
-  if (!pathValue) return undefined;
-  const entries = pathValue.split(path.delimiter);
-  // Native Bash may use a different cwd from this extension process. Without
-  // that cwd, relative and empty entries cannot be validated against the hit.
-  if (entries.some((entry) => !path.isAbsolute(entry))) return undefined;
-  for (const entry of entries) {
-    const candidate = path.join(entry, name);
-    try {
-      if (!fs.statSync(candidate).isFile()) continue;
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch {
-      // Shell PATH lookup continues past missing and non-executable entries.
-    }
-  }
-  return undefined;
-}
-
-function isTrustedAdbExecutable(program: string): boolean {
-  const candidate = program.includes("/") ? program : resolvePathExecutable(program);
-  if (!candidate) return false;
-  try {
-    const realProgram = fs.realpathSync(candidate);
-    const explicitlyTrusted = TRUSTED_ADB_EXECUTABLES[realProgram] === true;
-    if (!explicitlyTrusted &&
-        (!TRUSTED_EXECUTABLE_DIRECTORIES.has(path.posix.dirname(realProgram)) ||
-         path.posix.basename(realProgram) !== "adb")) return false;
-    const stat = fs.statSync(realProgram);
-    if (!stat.isFile() || (stat.mode & 0o111) === 0 || (stat.mode & 0o022) !== 0) return false;
-    if (process.getuid?.() === stat.uid && (stat.mode & 0o200) !== 0) return false;
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function validPrivateAdbCleanup(program: string, args: string[]): boolean {
-  if (program !== "adb" &&
-      (!/^\/[A-Za-z0-9._/-]+$/.test(program) || path.posix.basename(program) !== "adb" || program.split("/").includes(".."))) {
-    return false;
-  }
-  if (!isTrustedAdbExecutable(program)) return false;
-  const socket = args.length === 3 && args[0] === "-L" && args[2] === "kill-server"
-    ? args[1]
-    : undefined;
-  const prefix = "localfilesystem:/tmp/";
-  if (!socket?.startsWith(prefix) || !socket.endsWith(".sock")) return false;
-  const segments = socket.slice(prefix.length).split("/");
-  if (!segments.every((segment) =>
-    segment !== "." && segment !== ".." && /^[A-Za-z0-9._-]+$/.test(segment))) return false;
-  try {
-    if (process.getuid === undefined) return false;
-    const uid = process.getuid();
-    const resolvedSocket = fs.realpathSync(socket.slice("localfilesystem:".length));
-    const resolvedTmp = fs.realpathSync("/tmp");
-    if (!resolvedSocket.endsWith(".sock") || !isWithinDirectory(resolvedSocket, resolvedTmp)) return false;
-    const socketStat = fs.statSync(resolvedSocket);
-    if (!socketStat.isSocket() || socketStat.uid !== uid) return false;
-    const parent = path.posix.dirname(resolvedSocket);
-    if (parent === resolvedTmp) return false;
-    const parentStat = fs.statSync(parent);
-    return parentStat.isDirectory() && parentStat.uid === uid && (parentStat.mode & 0o077) === 0;
-  } catch {
-    return false;
-  }
-}
-
 function validInvocation(stage: string, depth: number): boolean {
   const tokens = roughTokenize(stage);
   let index = 0;
   while (index < tokens.length && isAssignment(tokens[index])) return false;
   if (index >= tokens.length) return false;
   const program = evaluateShellWord(tokens[index]);
-  const programName = path.posix.basename(program).toLowerCase();
   const rawArgs = tokens.slice(index + 1);
   const args = rawArgs.map(evaluateShellWord);
-  if (programName === "adb") return depth === 0 && validPrivateAdbCleanup(program, args);
   const normalizedProgram = path.posix.normalize(program);
   let ruleProgram = normalizedProgram;
   if (program.includes("/")) {
@@ -319,7 +239,5 @@ export function isFastAllow(command: string, depth = 0): boolean {
   if (depth > 1) return false;
   const stages = splitStages(command);
   if (stages === null || stages.length === 0) return false;
-  if (stages.some(isAdbStage) &&
-      (depth !== 0 || stages.length !== 1 || /['"`$\\;&|<>\r\n]/.test(command))) return false;
   return stages.every((stage) => validInvocation(stage, depth));
 }

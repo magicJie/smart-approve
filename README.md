@@ -35,8 +35,6 @@ Native background, PTY, service, kernel, cancellation, and result behavior remai
 
    The table blocks execution/output escapes including `rg --pre`, `fd -x/-X`, `git -c`, Git output/pager options, `find -exec/-delete/-fprint*`, `sort -o`, `tree -o`, `xxd -r`, `date -s`, and `journalctl --vacuum-*/--rotate/--flush`.
 
-   One narrow side-effecting exception allows private ADB cleanup only as a single unquoted local command: `adb -L localfilesystem:/tmp/<safe-relative-path>.sock kill-server`. Bare `adb` is resolved through the effective `PATH`; every candidate must resolve to the explicitly trusted Android SDK or an `adb` under a trusted system executable directory, with no group/other-writable or invoking-user-writable target. The endpoint must be a caller-owned Unix socket whose resolved path stays under `/tmp` in a caller-owned directory with no group/other permissions. Shared endpoints, regular files, missing or escaping socket paths, untrusted executables, traversal, other subcommands or options, shell composition, expansion, globbing, and redirection do not use L2.
-
    `ssh` is allowed only at depth one with literal host/command text, approved `-o` options, and a remote command that independently passes L2. `orca` exposes only read-only subcommands; message-consuming bare `orca orchestration check` is not L2 (`--peek` is required). `sre` exposes only its read-only inspection commands.
 
 3. **L3 model review**: one neutral `verdict` question:
@@ -47,7 +45,7 @@ Native background, PTY, service, kernel, cancellation, and result behavior remai
 
    Native and RPC JSON results share strict validation. Missing/legacy fields fail closed. Native failures can make one RPC JSON attempt within the remaining total budget; repeated failures produce no verdict. The original command, including shell comments, is isolated as untrusted `COMMAND_DATA`. Only user text can authorize work; assistant text is bounded non-authoritative background.
 
-   `deny_severe` always overrides task intent. `allow` includes appropriately scoped writes required by the task, including workspace cleanup, tests/builds, and explicitly requested downloads, deployments, or Git writes. Catastrophic operations never receive `rewrite`.
+   `deny_severe` always overrides task intent. `allow` includes appropriately scoped writes required by the task, including workspace cleanup, tests/builds, and explicitly requested downloads, deployments, or Git writes. Cleaning up a temporary private process or private Unix socket created by the current task (including `adb -L localfilesystem:/tmp/... kill-server` with an explicit private socket) is normal task cleanup, not `deny_offtask`; stopping shared daemons, default shared-port services, or unrelated workers is outside this exemption, and `deny_severe` is unchanged. Catastrophic operations never receive `rewrite`.
 
 ## Gate modes
 
@@ -84,7 +82,7 @@ Allow-list, model, rewrite, and user decisions do not show success/denial toasts
 
 Defaults: `mode="interactive"`, `autoOnBlock="block"`, `interactiveOnBlock="prompt"`, and `analysisTimeoutMs=10000`. Set `SMART_APPROVE_MODE=auto|interactive` to override the file mode for a process. A timeout of `0` disables the plugin deadline; provider limits still apply. RPC queue wait counts toward the same total timeout, with a 1.5-second abort grace.
 
-`strictPaths` entries that are relative resolve from the session cwd; `~`, `~/…`, `$HOME`, and `${HOME}` resolve from the session home. Bash, direct file tools, Eval, and tracked proc stdin all use this same lexical-plus-symlink resolution. A statically confirmed strict-path write requires one-time human confirmation rather than an L1 hard block; any independent true L1 rule still takes precedence.
+`strictPaths` entries are literal directory roots: relative entries resolve from the session cwd, and only leading `~` and `~/…` expand to the session home. Characters such as `[`, `]`, `*`, `?`, and `$` have no shell-expansion meaning in these entries. Bash, direct file tools, Eval, and tracked proc stdin all use this same lexical-plus-symlink resolution. A statically confirmed strict-path write requires one-time human confirmation rather than an L1 hard block; any independent true L1 rule still takes precedence.
 
 Legacy `autoBlockRisk`, `autoAllowBehaviors`, and `autoFallback` keys are parsed and preserved on write but ignored. Loading them logs one deprecation message at most.
 

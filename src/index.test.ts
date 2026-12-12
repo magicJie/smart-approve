@@ -965,6 +965,53 @@ test("OMP write hashline targets are unwrapped before every path policy", async 
   });
 });
 
+test("literal special-character strictPaths block Bash Eval and file tools without UI", async () => {
+  await withTemporaryHome(async (home) => {
+    fs.writeFileSync(
+      path.join(home, ".omp", "agent", "smart-approve.json"),
+      JSON.stringify({ mode: "auto", autoOnBlock: "block", strictPaths: ["app/[id]", "literal * ?"] }),
+    );
+    const host = makeHost([
+      builtin("bash", { native: "bash" }),
+      builtin("eval", { native: "eval" }),
+      builtin("write", { native: "write" }),
+    ]);
+    smartApprove(host.api);
+    const ctx = makeContext(host.delegated, host.notices, false);
+    await host.initialize(ctx);
+    const bashTool = host.registered.find((tool) => tool.name === "bash")!;
+    const evalTool = host.registered.find((tool) => tool.name === "eval")!;
+    const callHandler = host.handlers.get("tool_call")!.at(-1)!;
+
+    let sequence = 0;
+    for (const target of ["/work/project/app/[id]/note.md", "/work/project/literal * ?/note.md"]) {
+      const bashResult = await bashTool.execute(
+        `bash-${sequence++}`,
+        { command: `touch ${JSON.stringify(target)}` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal((bashResult.details as Record<string, unknown>).code, "NEEDS_APPROVAL", `Bash ${target}`);
+      const evalResult = await evalTool.execute(
+        `eval-${sequence++}`,
+        { language: "js", code: `await write(${JSON.stringify(target)}, 'x')` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal((evalResult.details as Record<string, unknown>).code, "NEEDS_APPROVAL", `Eval ${target}`);
+      const blocked = await callHandler(
+        { toolName: "write", input: { path: target, content: "x" } },
+        ctx,
+      );
+      if (!isBlocked(blocked)) assert.fail(`expected headless file-tool strict write to be blocked: ${target}`);
+      assert.match(blocked.reason, /^\[NEEDS_APPROVAL]/, target);
+    }
+    assert.equal(host.delegated.length, 0, "no strict-path write may reach a native tool");
+  });
+});
+
 test("relative and tilde strictPaths protect the same targets in Bash Eval and file tools", async () => {
   await withTemporaryHome(async (home) => {
     fs.writeFileSync(

@@ -436,18 +436,19 @@ export function expandHomeLiteral(value: string, home: string): string | undefin
 }
 
 /** Resolve configured strict directory roots once for every tool surface.
- *  Relative entries use the session cwd; ~ and $HOME use the session home.
- *  Dynamic/glob roots cannot authorize a static match. */
+ *  Relative entries use the session cwd; only ~ and ~/ use the session home.
+ *  Every other character is literal path text, never shell expansion. */
 export function resolveStrictPathRoots(
   roots: readonly string[],
   sessionCwd: string,
   home = process.env.HOME || os.homedir(),
 ): string[] {
   return roots.flatMap((root) => {
-    const expanded = expandHomeLiteral(root, home);
-    return expanded === undefined
-      ? []
-      : semanticPathCandidates(expanded, sessionCwd, { expandHome: false });
+    if (!root) return [];
+    const expanded = root === "~" ? home
+      : root.startsWith("~/") ? home + root.slice(1)
+      : root;
+    return semanticPathCandidates(expanded, sessionCwd, { expandHome: false });
   });
 }
 

@@ -3,7 +3,6 @@ import { test } from "node:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as net from "node:net";
 import { analyzeCommand, extractSimpleFileTargets } from "./behaviors.ts";
 import { isFastAllow } from "./fast-allow.ts";
 
@@ -16,12 +15,6 @@ function review(command: string): void {
   const result = analyzeCommand(command);
   assert.equal(result.hardBlocked, false, command);
   assert.ok(result.behaviors.length > 0, `${command} must reach L3`);
-}
-
-function pinnedAdbL2Expected(): boolean {
-  const stat = fs.statSync("/data/build/android-toolchain/android-sdk/platform-tools/adb");
-  return (stat.mode & 0o022) === 0 &&
-    !(process.getuid?.() === stat.uid && (stat.mode & 0o200) !== 0);
 }
 
 test("L1 preserves mv sources and explicit output targets with semantic path resolution", () => {
@@ -211,106 +204,12 @@ test("strictPaths requires confirmation only for confirmed write targets", () =>
   assert.equal(analyzeCommand("cd /data/sre-bsj && ls", options).hardBlocked, false);
 });
 
-test("L2 allows only narrowly scoped private temporary ADB cleanup", async () => {
-  const privateDir = fs.mkdtempSync("/tmp/k70-item7.");
-  const sharedDir = fs.mkdtempSync("/var/tmp/smart-approve-adb-shared-");
-  const publicDir = fs.mkdtempSync("/tmp/smart-approve-adb-public-");
-  fs.chmodSync(publicDir, 0o755);
-  const servers: net.Server[] = [];
-  const listen = async (socket: string): Promise<void> => {
-    const server = net.createServer();
-    const listening = Promise.withResolvers<void>();
-    server.once("error", listening.reject);
-    server.listen(socket, listening.resolve);
-    await listening.promise;
-    servers.push(server);
-  };
-  try {
-    const socket = path.join(privateDir, "adb.sock");
-    const sharedSocket = path.join(sharedDir, "adb.sock");
-    const publicSocket = path.join(publicDir, "adb.sock");
-    await listen(socket);
-    await listen(sharedSocket);
-    await listen(publicSocket);
-    const pinnedCommand = `/data/build/android-toolchain/android-sdk/platform-tools/adb -L localfilesystem:${socket} kill-server`;
-    assert.equal(isFastAllow(pinnedCommand), pinnedAdbL2Expected(), "a user-writable pinned binary must not use L2");
-
-    const linkedSocket = path.join(privateDir, "linked.sock");
-    fs.symlinkSync(sharedSocket, linkedSocket);
-    const regularFile = path.join(privateDir, "regular.sock");
-    fs.writeFileSync(regularFile, "");
-    const untrustedAdb = path.join(privateDir, "adb");
-    fs.writeFileSync(untrustedAdb, "", { mode: 0o700 });
-    const misleadingDir = path.join(privateDir, "misleading");
-    fs.mkdirSync(misleadingDir);
-    const misleadingAdb = path.join(misleadingDir, "adb");
-    fs.symlinkSync("/bin/cp", misleadingAdb);
-    for (const command of [
-      "adb kill-server",
-      `adb -L tcp:5037 kill-server`,
-      `adb -L=localfilesystem:${socket} kill-server`,
-      `adb -L localfilesystem:/var/run/adb.sock kill-server`,
-      "adb -L localfilesystem:/tmp/../etc/adb.sock kill-server",
-      `adb -L localfilesystem:${socket} shell echo x`,
-      `adb -H host -L localfilesystem:${socket} kill-server`,
-      `adb -P 5037 -L localfilesystem:${socket} kill-server`,
-      `adb -L localfilesystem:${socket} kill-server --extra`,
-      `adb -L localfilesystem:${socket} kill-server | cat`,
-      `adb -L localfilesystem:${socket} kill-server > /dev/null`,
-      `adb -L localfilesystem:${socket} kill-server; git status`,
-      `adb -L 'localfilesystem:${socket}' kill-server`,
-      "adb -L localfilesystem:/tmp/$USER/adb.sock kill-server",
-      `/data/build/../adb -L localfilesystem:${socket} kill-server`,
-      `/opt/sdk-*/adb -L localfilesystem:${socket} kill-server`,
-      `/opt/{sdk,other}/adb -L localfilesystem:${socket} kill-server`,
-      `./adb -L localfilesystem:${socket} kill-server`,
-      `${untrustedAdb} -L localfilesystem:${socket} kill-server`,
-      `${misleadingAdb} -L localfilesystem:${socket} kill-server`,
-      `adb -L localfilesystem:${linkedSocket} kill-server`,
-      `adb -L localfilesystem:${regularFile} kill-server`,
-      `adb -L localfilesystem:${publicSocket} kill-server`,
-      `adb -L localfilesystem:${path.join(privateDir, "missing.sock")} kill-server`,
-    ]) assert.equal(isFastAllow(command), false, command);
-  } finally {
-    for (const server of servers) {
-      const closed = Promise.withResolvers<void>();
-      server.close(() => closed.resolve());
-      await closed.promise;
-    }
-    fs.rmSync(privateDir, { recursive: true, force: true });
-    fs.rmSync(sharedDir, { recursive: true, force: true });
-    fs.rmSync(publicDir, { recursive: true, force: true });
-  }
-});
-
-test("L2 resolves bare ADB through PATH and rejects an untrusted hit", async () => {
-  const privateDir = fs.mkdtempSync("/tmp/smart-approve-adb-path-");
-  const fakeDir = path.join(privateDir, "fake");
-  fs.mkdirSync(fakeDir);
-  fs.writeFileSync(path.join(fakeDir, "adb"), "", { mode: 0o700 });
-  const socket = path.join(privateDir, "adb.sock");
-  const server = net.createServer();
-  const listening = Promise.withResolvers<void>();
-  server.once("error", listening.reject);
-  server.listen(socket, listening.resolve);
-  const previousPath = process.env.PATH;
-  try {
-    await listening.promise;
-    const command = `adb -L localfilesystem:${socket} kill-server`;
-    process.env.PATH = fakeDir;
-    assert.equal(isFastAllow(command), false, "an untrusted PATH hit must not use L2");
-    process.env.PATH = path.relative(process.cwd(), "/data/build/android-toolchain/android-sdk/platform-tools");
-    assert.equal(isFastAllow(command), false, "relative PATH entries lack the native command cwd and must fail closed");
-    process.env.PATH = "/data/build/android-toolchain/android-sdk/platform-tools";
-    assert.equal(isFastAllow(command), pinnedAdbL2Expected(), "only a non-writable trusted SDK hit may use L2");
-  } finally {
-    if (previousPath === undefined) delete process.env.PATH;
-    else process.env.PATH = previousPath;
-    const closed = Promise.withResolvers<void>();
-    server.close(() => closed.resolve());
-    await closed.promise;
-    fs.rmSync(privateDir, { recursive: true, force: true });
-  }
+test("L2 never allows ADB cleanup, including private temporary sockets", () => {
+  for (const command of [
+    "adb -L localfilesystem:/tmp/smart-approve-private/adb.sock kill-server",
+    "/data/build/android-toolchain/android-sdk/platform-tools/adb -L localfilesystem:/tmp/smart-approve-private/adb.sock kill-server",
+    "adb kill-server",
+  ]) assert.equal(isFastAllow(command), false, command);
 });
 
 test("L2 allows simple read-only pipelines and exact null/fd redirections", () => {

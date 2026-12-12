@@ -3,7 +3,7 @@ import { test } from "node:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ProtectedPathMatcher, isSelfPrivilegeWriteTarget, isUserWritablePath, resolveFilesystemPathCandidates, semanticPathCandidates } from "./paths.ts";
+import { ProtectedPathMatcher, isSelfPrivilegeWriteTarget, isUserWritablePath, resolveFilesystemPathCandidates, resolveStrictPathRoots, semanticPathCandidates } from "./paths.ts";
 
 test("protected relative paths resolve from the session working directory", () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "smart-approve-paths-"));
@@ -13,6 +13,20 @@ test("protected relative paths resolve from the session working directory", () =
     assert.equal(matcher.isProtected("nested/.aws/config", cwd), false);
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("strictPaths roots preserve literal special characters and expand only leading tilde", () => {
+  const cwd = path.join(os.tmpdir(), "smart-approve-literal-cwd");
+  const home = path.join(os.tmpdir(), "smart-approve-literal-home");
+  for (const [root, expected] of [
+    ["app/[id]", path.join(cwd, "app/[id]")],
+    ["literal * ?", path.join(cwd, "literal * ?")],
+    ["sandbox", path.join(cwd, "sandbox")],
+    ["~", home],
+    ["~/literal/{id}", path.join(home, "literal/{id}")],
+  ]) {
+    assert.ok(resolveStrictPathRoots([root], cwd, home).includes(expected), root);
   }
 });
 
